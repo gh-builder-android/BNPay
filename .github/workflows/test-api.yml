@@ -1,0 +1,14 @@
+name: Test BNPay API
+on: workflow_dispatch
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create test order
+        env:
+          KEY: ${{ secrets.BNPAY_API_KEY }}
+        run: |
+          curl -sS -i -X POST https://bnpay-gateway.muhammedomor-dev.workers.dev/api/v1/orders \
+            -H "Authorization: Bearer $KEY" \
+            -H "Content-Type: application/json" \
+            -d '{"amount":"10.00","external_ref":"TEST-1"}'
