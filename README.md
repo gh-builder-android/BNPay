@@ -21,4 +21,11 @@
 - **Android Keystore (AES-256-GCM)** এনক্রিপশন ও **HMAC-SHA256 + timestamp** স্বাক্ষর।
 - কখনোই বিকাশ/নগদ পিন বা OTP চাওয়া হয় না।
 
+## অটোমেটিক ডিপ্লয় (কোনো ম্যানুয়াল কমান্ড নেই)
+GitHub রিপোর `Settings → Secrets and variables → Actions`-এ শুধু নিচের Secret গুলো দিন:
+- Cloudflare: `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `ADMIN_PASSWORD`, `SESSION_SECRET`
+- Android APK: `KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD` (alias: `upload`)
+
+এরপর `Deploy BNPay to Cloudflare` ও `Build & Release BNPay APK` workflow অটোমেটিক D1 ডাটাবেস তৈরি, migration, Worker+Web ডিপ্লয় এবং সাইনড APK বিল্ড করে দেবে।
+
 বিস্তারিত সেটআপ জানতে দেখুন: [docs/SETUP_BN.md](docs/SETUP_BN.md) এবং [docs/API.md](docs/API.md)।

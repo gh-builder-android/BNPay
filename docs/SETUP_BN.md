@@ -1,66 +1,50 @@
-# BNPay সেটআপ গাইড (বাংলা)
+# BNPay অটোমেটিক সেটআপ গাইড (GitHub Actions + Secrets)
 
-এই গাইড অনুসরণ করে যে কেউ **Cloudflare ফ্রি প্ল্যানে** নিজের আলাদা **বিকাশ ও নগদ পেমেন্ট গেটওয়ে (BNPay)** চালু করতে পারবেন।
-
----
-
-## ১. GitHub রিপো Fork ও Cloudflare ডিপ্লয়
-1. এই GitHub রিপোটি **Fork** করুন।
-2. README-এর **Deploy to Cloudflare** বোতামে ক্লিক করুন (অথবা CLI দিয়ে):
-   ```bash
-   cd worker
-   npm install
-   npx wrangler d1 create bnpay-db
-   # প্রাপ্ত database_id টি worker/wrangler.toml ফাইলে বসান
-   npx wrangler d1 migrations apply bnpay-db --remote
-   cd ../web && npm install && npm run build
-   cd ../worker && npm run deploy
-   ```
-3. **গোপন Secret সেট করুন** (কখনো রিপোতে কমিট করবেন না):
-   ```bash
-   cd worker
-   npx wrangler secret put ADMIN_PASSWORD
-   npx wrangler secret put SESSION_SECRET
-   ```
+কোনো ম্যানুয়াল CLI বা কমান্ড চালাতে হবে না। শুধু **GitHub Secrets** বসিয়ে দিলেই **GitHub Actions** নিজে থেকেই:
+- ওয়েব পেমেন্ট পেজ ও অ্যাডমিন প্যানেল বিল্ড করবে
+- Cloudflare-এ **D1 ডাটাবেস (`bnpay-db`)** অটো তৈরি ও migration চালাবে
+- Worker ডিপ্লয় করবে ও গোপন secret সেট করবে
+- **BNPay Android APK (`com.bnpay.gateway`)** টেস্ট করে সাইনড রিলিজ তৈরি করবে
 
 ---
 
-## ২. ওয়েব অ্যাডমিন প্যানেল বা অ্যাপের ভেতরেই লগইন
-- ডিপ্লয় হওয়ার পর আপনার সার্ভার URL হবে: `https://bnpay-gateway.<subdomain>.workers.dev`
-- **BNPay Android অ্যাপের** `অ্যাডমিন` ট্যাবে গিয়ে অথবা ব্রাউজারে ওই URL খুলে `ADMIN_PASSWORD` দিয়ে লগইন করুন।
-- **সেটিংস** থেকে ব্যবসার নাম, লোগো URL, **বিকাশ নম্বর**, ও **নগদ নম্বর** সংরক্ষণ করুন।
-- প্রতিটি ওয়েবসাইট/অ্যাপের জন্য আলাদা **প্রজেক্ট** তৈরি করে নিজস্ব **নাম, লোগো, API Key ও Webhook URL** সেট করুন।
+## ১. GitHub Secrets যোগ করুন
+GitHub রিপোর `Settings → Secrets and variables → Actions → New repository secret`-এ গিয়ে নিচের ৭টি Secret দিন:
+
+### Cloudflare ডিপ্লয়ের জন্য (৪টি)
+| Secret নাম | কোথায় পাবেন / কী দেবেন |
+|---|---|
+| `CLOUDFLARE_API_TOKEN` | Cloudflare Dashboard → My Profile → API Tokens → Create Token (**Workers Scripts Edit** + **D1 Edit** + **Account Settings Read**) |
+| `CLOUDFLARE_ACCOUNT_ID` | Cloudflare Dashboard → ডানপাশে **Account ID** |
+| `ADMIN_PASSWORD` | অ্যাডমিন প্যানেলে লগইন করার জন্য আপনার পছন্দের শক্ত পাসওয়ার্ড |
+| `SESSION_SECRET` | লম্বা র‍্যান্ডম স্ট্রিং (কমপক্ষে ৩২ অক্ষর) |
+
+### সাইনড Android APK-এর জন্য (৩টি)
+| Secret নাম | কী দেবেন |
+|---|---|
+| `KEYSTORE_BASE64` | আপনার `.jks` keystore ফাইলের base64 টেক্সট (key alias অবশ্যই `upload` হতে হবে) |
+| `STORE_PASSWORD` | keystore-এর পাসওয়ার্ড |
+| `KEY_PASSWORD` | key-এর পাসওয়ার্ড |
+
+*(ঐচ্ছিক: আলাদা D1 নাম চাইলে `Settings → Secrets and variables → Actions → Variables`-এ `D1_DATABASE_NAME` দিতে পারেন; না দিলে ডিফল্ট `bnpay-db` ব্যবহার হবে।)*
 
 ---
 
-## ৩. Android অ্যাপ ইনস্টল ও অনুমতি (গুরুত্বপূর্ণ)
-- মূল রিপোর **GitHub Releases** থেকে `BNPay` APK নামিয়ে ইনস্টল করুন (প্যাকেজ: `com.bnpay.gateway`)।
-- **Restricted Settings চালু করা (Android 13/14/15+):**
-  1. `Settings` → `Apps` → `BNPay` খুলুন।
-  2. উপরে ডানদিকের ৩-ডট (⋮) মেনুতে ট্যাপ করুন।
-  3. **Allow restricted settings** চালু করুন।
-- **BNPay অ্যাপের `সেটআপ` ট্যাব** খুলে:
-  - `SMS গ্রহণের অনুমতি` দিন (শুধু `bKash` ও `NAGAD` SMS ধরা হবে)।
-  - `Battery Optimization` **Unrestricted** করুন, যাতে ব্যাকগ্রাউন্ডে SMS ফরওয়ার্ড বন্ধ না হয়।
-  - Xiaomi/Oppo/Vivo/Realme ফোনে `Autostart` চালু রাখুন।
+## ২. অটোমেটিক রান করুন
+1. `main` ব্রাঞ্চে push করলেই (অথবা GitHub-এর **Actions** ট্যাবে গিয়ে):
+   - **`Deploy BNPay to Cloudflare`** রান করে **Job Summary** থেকে আপনার লাইভ `https://bnpay-gateway.<subdomain>.workers.dev` URL নিন।
+   - **`Build & Release BNPay APK`** রান করে **Artifacts** থেকে (অথবা `v1.0.0` ট্যাগ পুশ করলে **Releases** থেকে) `BNPay` APK ডাউনলোড করুন।
 
 ---
 
-## ৪. ডিভাইস যুক্ত করা (QR স্ক্যান)
-1. অ্যাডমিন প্যানেল (অ্যাপ বা ওয়েব) → **ডিভাইস** → ফোনের নাম দিয়ে **QR কোড তৈরি করুন**।
-2. ফরোয়ার্ডার ফোনে **ফরোয়ার্ডার** ট্যাব → **QR স্ক্যান** করে যুক্ত করুন।
-3. `সংযোগ পরীক্ষা` বাটনে চাপ দিয়ে অনলাইন নিশ্চিত করুন।
-4. একই ফোনে **bKash ও NAGAD** দুটোই (একই SIM বা SIM 1 / SIM 2) একসাথে কাজ করবে।
+## ৩. ফোনে ইনস্টল ও যুক্ত করা
+1. বিকাশ ও নগদ সিম থাকা ফোনে APK ইনস্টল করুন।
+2. **Android 13/14/15+:** `Settings → Apps → BNPay → ⋮ → Allow restricted settings` চালু করুন।
+3. অ্যাপের **`সেটআপ`** ট্যাব থেকে **SMS অনুমতি**, **নোটিফিকেশন**, এবং **Battery Optimization (Unrestricted)** চালু করুন।
+4. অ্যাপের **`অ্যাডমিন`** ট্যাবে গিয়ে আপনার `https://...workers.dev` URL ও `ADMIN_PASSWORD` দিয়ে লগইন করুন।
+5. **`সেটিংস ও API`** → বিকাশ/নগদ নম্বর সেভ করুন → **`ডিভাইস`** → QR কোড তৈরি করুন → **`ফরোয়ার্ডার`** ট্যাবে স্ক্যান করে `সংযোগ পরীক্ষা` চাপুন।
 
 ---
 
-## ৫. আসল SMS ফরম্যাট যাচাই (অত্যন্ত জরুরি)
-ডিফল্ট `sms_parser_rules` খসড়া হিসেবে দেওয়া আছে। ডিপ্লয়ের পর আপনার আসল **বিকাশ ও নগদের টাকা পাওয়ার SMS** (ব্যক্তিগত নম্বর ঢেকে) দিয়ে `worker/migrations/` অথবা D1 টেবিলের `body_regex` মিলিয়ে নিন—এতে APK বদলাতে হবে না।
-
----
-
-## ৬. নিরাপত্তা নীতি
-- শুধু **HTTPS** সংযোগ গ্রহণযোগ্য।
-- কখনোই বিকাশ বা নগদের অফিসিয়াল পেজ নকল করা হয় না এবং **পিন বা OTP কখনোই চাওয়া হয় না**।
-- ডিভাইস কী **Android Keystore (AES-256-GCM)** দিয়ে এনক্রিপ্ট করে রাখা হয়।
-- প্রতিটি SMS ও Ping **HMAC-SHA256 + timestamp (±5 মিনিট)** দিয়ে স্বাক্ষরিত।
+## ৪. আসল SMS ফরম্যাট যাচাই
+ডিফল্ট `sms_parser_rules` খসড়া হিসেবে আছে। লাইভ পেমেন্ট নেওয়ার আগে বিকাশ ও নগদের আসল (ব্যক্তিগত নম্বর ঢেকে) টাকা পাওয়ার SMS মিলিয়ে নিন—এতে APK বদলাতে হবে না।

@@ -1,0 +1,148 @@
+name: Deploy BNPay to Cloudflare
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'worker/**'
+      - 'web/**'
+      - '.github/workflows/deploy-cloudflare.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: bnpay-cloudflare-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Test, Migrate D1 & Deploy Worker + Web
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      D1_DATABASE_NAME: ${{ vars.D1_DATABASE_NAME || 'bnpay-db' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate required GitHub Secrets
+        env:
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+        run: |
+          MISSING=""
+          [ -z "$CLOUDFLARE_API_TOKEN" ] && MISSING="$MISSING CLOUDFLARE_API_TOKEN"
+          [ -z "$CLOUDFLARE_ACCOUNT_ID" ] && MISSING="$MISSING CLOUDFLARE_ACCOUNT_ID"
+          [ -z "$ADMIN_PASSWORD" ] && MISSING="$MISSING ADMIN_PASSWORD"
+          [ -z "$SESSION_SECRET" ] && MISSING="$MISSING SESSION_SECRET"
+          if [ -n "$MISSING" ]; then
+            echo "::error::Missing required GitHub Secrets:$MISSING"
+            echo "Add them in: Repository Settings -> Secrets and variables -> Actions"
+            exit 1
+          fi
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install & build Web (Payment Page + Admin Panel)
+        working-directory: web
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+
+      - name: Install Worker dependencies
+        working-directory: worker
+        run: npm install --no-audit --no-fund
+
+      - name: Typecheck & run Worker unit tests
+        working-directory: worker
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Find or auto-create D1 database
+        id: d1
+        working-directory: worker
+        run: |
+          DB_ID=$(npx wrangler d1 list --json | node -e "
+            const fs = require('fs');
+            const list = JSON.parse(fs.readFileSync(0, 'utf8'));
+            const found = list.find(d => d.name === process.env.D1_DATABASE_NAME);
+            if (found && found.uuid) console.log(found.uuid);
+          ")
+          if [ -z "$DB_ID" ]; then
+            echo "D1 database '$D1_DATABASE_NAME' not found. Creating automatically..."
+            npx wrangler d1 create "$D1_DATABASE_NAME"
+            DB_ID=$(npx wrangler d1 list --json | node -e "
+              const fs = require('fs');
+              const list = JSON.parse(fs.readFileSync(0, 'utf8'));
+              const found = list.find(d => d.name === process.env.D1_DATABASE_NAME);
+              if (found && found.uuid) console.log(found.uuid);
+            ")
+          fi
+          if ! echo "$DB_ID" | grep -Eq '^[0-9a-fA-F-]{36}$'; then
+            echo "::error::Failed to resolve a valid D1 database UUID for '$D1_DATABASE_NAME'."
+            exit 1
+          fi
+          echo "Resolved D1 database UUID for $D1_DATABASE_NAME."
+          echo "database_id=$DB_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Patch wrangler.toml for this deployment
+        working-directory: worker
+        env:
+          TARGET_DB_ID: ${{ steps.d1.outputs.database_id }}
+        run: |
+          node -e "
+            const fs = require('fs');
+            let content = fs.readFileSync('wrangler.toml', 'utf8');
+            content = content.replace(
+              /database_name\s*=\s*\"[^\"]+\"/,
+              'database_name = \"' + process.env.D1_DATABASE_NAME + '\"'
+            );
+            content = content.replace(
+              /database_id\s*=\s*\"[^\"]+\"/,
+              'database_id = \"' + process.env.TARGET_DB_ID + '\"'
+            );
+            fs.writeFileSync('wrangler.toml', content);
+          "
+
+      - name: Apply D1 database migrations automatically
+        working-directory: worker
+        run: npx wrangler d1 migrations apply "$D1_DATABASE_NAME" --remote
+
+      - name: Deploy Worker & Web static assets
+        id: deploy_worker
+        working-directory: worker
+        run: |
+          set -o pipefail
+          OUT=$(npx wrangler deploy 2>&1)
+          echo "$OUT"
+          URL=$(echo "$OUT" | grep -Eo 'https://[a-zA-Z0-9.-]+\.workers\.dev' | head -n 1 || true)
+          echo "worker_url=$URL" >> "$GITHUB_OUTPUT"
+
+      - name: Sync Worker secrets from GitHub Secrets
+        working-directory: worker
+        env:
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+        run: |
+          printf '%s' "$ADMIN_PASSWORD" | npx wrangler secret put ADMIN_PASSWORD
+          printf '%s' "$SESSION_SECRET" | npx wrangler secret put SESSION_SECRET
+
+      - name: Write deployment summary
+        run: |
+          {
+            echo "## BNPay Cloudflare Deployment Complete"
+            echo "- **D1 Database:** \`$D1_DATABASE_NAME\` (auto-created & migrated)"
+            if [ -n "${{ steps.deploy_worker.outputs.worker_url }}" ]; then
+              echo "- **Server URL:** ${{ steps.deploy_worker.outputs.worker_url }}"
+              echo "- **Next Step:** Open the BNPay Android app → **অ্যাডমিন** tab → paste this HTTPS URL + your \`ADMIN_PASSWORD\`."
+            else
+              echo "- Check the deploy step log above for your assigned \`https://*.workers.dev\` URL."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
