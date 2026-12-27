@@ -19,12 +19,14 @@ GitHub রিপোর `Settings → Secrets and variables → Actions → New r
 | `ADMIN_PASSWORD` | অ্যাডমিন প্যানেলে লগইন করার জন্য আপনার পছন্দের শক্ত পাসওয়ার্ড |
 | `SESSION_SECRET` | লম্বা র‍্যান্ডম স্ট্রিং (কমপক্ষে ৩২ অক্ষর) |
 
-### সাইনড Android APK-এর জন্য (৩টি)
+### সাইনড Android APK-এর জন্য (ঐচ্ছিক — না দিলেও অটোমেটিক ইনস্টলযোগ্য APK তৈরি হবে)
 | Secret নাম | কী দেবেন |
 |---|---|
 | `KEYSTORE_BASE64` | আপনার `.jks` keystore ফাইলের base64 টেক্সট (key alias অবশ্যই `upload` হতে হবে) |
 | `STORE_PASSWORD` | keystore-এর পাসওয়ার্ড |
 | `KEY_PASSWORD` | key-এর পাসওয়ার্ড |
+
+*(এই ৩টি না দিলেও GitHub Actions অটোমেটিক ইনস্টলযোগ্য `bnpay-apk` তৈরি করে দেবে। পরে আপডেট ওভাররাইট করার জন্য এই ৩টি Secret যোগ করলে সাইনড Release APK তৈরি হবে।)*
 
 *(ঐচ্ছিক: আলাদা D1 নাম চাইলে `Settings → Secrets and variables → Actions → Variables`-এ `D1_DATABASE_NAME` দিতে পারেন; না দিলে ডিফল্ট `bnpay-db` ব্যবহার হবে।)*
 
