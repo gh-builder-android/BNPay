@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BNPay</string>
+    <string name="tagline">বিকাশ ও নগদ সেল্ফ-হোস্টেড গেটওয়ে</string>
+
+    <!-- Navigation -->
+    <string name="nav_forwarder">ফরোয়ার্ডার</string>
+    <string name="nav_admin">অ্যাডমিন</string>
+    <string name="nav_guide">সেটআপ</string>
+
+    <!-- Common -->
+    <string name="save">সংরক্ষণ</string>
+    <string name="cancel">বাতিল</string>
+    <string name="copy">কপি</string>
+    <string name="copied">কপি হয়েছে</string>
+    <string name="refresh">রিফ্রেশ</string>
+    <string name="close">বন্ধ</string>
+    <string name="retry">আবার চেষ্টা</string>
+    <string name="delete">মুছুন</string>
+    <string name="connect">যুক্ত করুন</string>
+    <string name="disconnect">বিচ্ছিন্ন করুন</string>
+    <string name="scan_qr">QR স্ক্যান</string>
+    <string name="status_online">অনলাইন</string>
+    <string name="status_offline">অফলাইন</string>
+    <string name="status_paused">বন্ধ আছে</string>
+    <string name="status_active">চালু আছে</string>
+    <string name="https_only_hint">শুধু HTTPS সার্ভার URL গ্রহণযোগ্য</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "BNPay",
+  "description": "Self-hosted bKash & Nagad SMS payment gateway companion app and built-in Bangla admin panel powered by Cloudflare Workers and D1.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
