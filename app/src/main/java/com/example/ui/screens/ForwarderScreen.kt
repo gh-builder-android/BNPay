@@ -193,13 +193,16 @@ fun ForwarderScreen(
                             )
                         }
 
-                        // Dual-SIM active filter chips
+                        // Dual-SIM active filter chips + 24/7 reliability badge
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            StatusPill("bKash ফিল্টার চালু", BkashAccent)
-                            StatusPill("NAGAD ফিল্টার চালু", NagadAccent)
+                            StatusPill("bKash ফিল্টার", BkashAccent)
+                            StatusPill("NAGAD ফিল্টার", NagadAccent)
+                            if (isPaired && config.forwarderEnabled) {
+                                StatusPill("২৪/৭ সচল", EmeraldPrimary)
+                            }
                         }
 
                         if (isPaired) {

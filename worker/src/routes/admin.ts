@@ -12,9 +12,23 @@ import {
   verifySessionToken,
 } from '../crypto';
 import { getSettings } from '../matching';
-import { checkRateLimit, isSafeHttpOrHttpsUrl, isSafeWebhookUrl, writeAuditLog } from '../security';
+import { parseIncomingSms } from '../parser';
+import {
+  checkRateLimit,
+  isAllowedRedirectUrl,
+  isSafeHttpOrHttpsUrl,
+  isSafeWebhookUrl,
+  writeAuditLog,
+} from '../security';
+import {
+  buildOtpAuthUri,
+  consumeRecoveryCode,
+  generateBase32Secret,
+  generateRecoveryCodes,
+  verifyTotpCode,
+} from '../totp';
 import { deliverWebhookById, enqueueOrderPaidWebhook } from '../webhooks';
-import type { Env, OrderRow, ProjectRow } from '../types';
+import type { AdminSecurityRow, Env, OrderRow, ProjectRow, SmsParserRuleRow } from '../types';
 
 export const adminRoutes = new Hono<{ Bindings: Env }>();
 
@@ -24,6 +38,32 @@ function extractToken(c: { req: { header: (n: string) => string | undefined }; }
   const auth = c.req.header('Authorization') ?? '';
   if (auth.startsWith('Bearer ')) return auth.slice(7).trim();
   return cookieVal;
+}
+
+const BD_OFFSET_SEC = 6 * 3600; // Asia/Dhaka UTC+6
+
+function parseRecoveryHashes(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+async function getAdminSecurity(db: D1Database): Promise<AdminSecurityRow | null> {
+  return db.prepare('SELECT * FROM admin_security WHERE id = 1').first<AdminSecurityRow>();
+}
+
+function issueSessionCookie(c: Parameters<typeof setCookie>[0], token: string) {
+  setCookie(c, SESSION_COOKIE, token, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'Lax',
+    path: '/',
+    maxAge: 60 * 60 * 24 * 7,
+  });
 }
 
 adminRoutes.post('/login', async (c) => {
@@ -53,17 +93,109 @@ adminRoutes.post('/login', async (c) => {
     return c.json({ error: 'invalid_credentials' }, 401);
   }
 
-  const token = await signSessionToken(sessionSecret);
-  setCookie(c, SESSION_COOKIE, token, {
-    httpOnly: true,
-    secure: true,
-    sameSite: 'Lax',
-    path: '/',
-    maxAge: 60 * 60 * 24 * 7,
+  const security = await getAdminSecurity(c.env.DB).catch(() => null);
+  const totpEnabled = security?.totp_enabled === 1 && Boolean(security.totp_secret);
+
+  if (totpEnabled) {
+    const tempToken = await signSessionToken(sessionSecret, 300, '2fa_pending');
+    return c.json({
+      ok: true,
+      requires_2fa: true,
+      temp_token: tempToken,
+      totp_enabled: true,
+    });
+  }
+
+  const token = await signSessionToken(sessionSecret, 60 * 60 * 24 * 7, 'admin');
+  issueSessionCookie(c, token);
+
+  await writeAuditLog(c.env.DB, 'admin', 'login', 'session', 'admin', { ip, totp: false });
+  return c.json({
+    ok: true,
+    token,
+    requires_2fa: false,
+    totp_enabled: false,
+    recommend_2fa: true,
+  });
+});
+
+adminRoutes.post('/login/verify-2fa', async (c) => {
+  const sessionSecret = c.env.SESSION_SECRET;
+  if (!sessionSecret) {
+    return c.json({ error: 'server_secrets_not_configured' }, 503);
+  }
+
+  const ip = c.req.header('CF-Connecting-IP') ?? 'unknown';
+  const allowed = await checkRateLimit(c.env.DB, `admin_2fa:${ip}`, 10, 600);
+  if (!allowed) {
+    return c.json({ error: 'too_many_2fa_attempts' }, 429);
+  }
+
+  let body: { temp_token?: unknown; code?: unknown; recovery_code?: unknown };
+  try {
+    body = await c.req.json<{ temp_token?: unknown; code?: unknown; recovery_code?: unknown }>();
+  } catch {
+    return c.json({ error: 'invalid_json' }, 400);
+  }
+
+  const tempToken = typeof body.temp_token === 'string' ? body.temp_token.trim() : '';
+  const pendingPayload = await verifySessionToken(sessionSecret, tempToken, '2fa_pending');
+  if (!pendingPayload) {
+    return c.json({ error: 'invalid_or_expired_2fa_session' }, 401);
+  }
+
+  const security = await getAdminSecurity(c.env.DB);
+  if (!security || security.totp_enabled !== 1 || !security.totp_secret) {
+    return c.json({ error: 'two_factor_not_enabled' }, 400);
+  }
+
+  const otpCode = typeof body.code === 'string' ? body.code.trim() : '';
+  const recoveryCode = typeof body.recovery_code === 'string' ? body.recovery_code.trim() : '';
+
+  let verified = false;
+  let usedRecovery = false;
+
+  if (otpCode) {
+    verified = await verifyTotpCode(security.totp_secret, otpCode);
+  } else if (recoveryCode) {
+    const hashes = parseRecoveryHashes(security.recovery_codes_json);
+    const consumed = await consumeRecoveryCode(recoveryCode, hashes);
+    if (consumed.matched) {
+      verified = true;
+      usedRecovery = true;
+      await c.env.DB
+        .prepare('UPDATE admin_security SET recovery_codes_json = ?, updated_at = ? WHERE id = 1')
+        .bind(JSON.stringify(consumed.remaining), nowSec())
+        .run();
+    }
+  } else {
+    return c.json({ error: 'code_required' }, 400);
+  }
+
+  if (!verified) {
+    return c.json({ error: 'invalid_2fa_code' }, 401);
+  }
+
+  const token = await signSessionToken(sessionSecret, 60 * 60 * 24 * 7, 'admin');
+  issueSessionCookie(c, token);
+
+  await writeAuditLog(c.env.DB, 'admin', 'login', 'session', 'admin', {
+    ip,
+    totp: !usedRecovery,
+    recovery_code: usedRecovery,
   });
 
-  await writeAuditLog(c.env.DB, 'admin', 'login', 'session', 'admin', { ip });
-  return c.json({ ok: true, token });
+  const remainingCodes = usedRecovery
+    ? parseRecoveryHashes((await getAdminSecurity(c.env.DB))?.recovery_codes_json).length
+    : parseRecoveryHashes(security.recovery_codes_json).length;
+
+  return c.json({
+    ok: true,
+    token,
+    totp_enabled: true,
+    used_recovery_code: usedRecovery,
+    recovery_codes_remaining: remainingCodes,
+  });
 });
 
 adminRoutes.post('/logout', async (c) => {
@@ -71,9 +203,10 @@ adminRoutes.post('/logout', async (c) => {
   return c.json({ ok: true });
 });
 
-// Require authenticated admin session for all remaining /admin/* routes
+// Require authenticated full admin session for all remaining /admin/* routes
 adminRoutes.use('*', async (c, next) => {
-  if (c.req.path.endsWith('/login') || c.req.path.endsWith('/logout')) {
+  const path = c.req.path;
+  if (path.endsWith('/login') || path.endsWith('/login/verify-2fa') || path.endsWith('/logout')) {
     return next();
   }
   const sessionSecret = c.env.SESSION_SECRET;
@@ -84,7 +217,7 @@ adminRoutes.use('*', async (c, next) => {
   const cookieToken = getCookie(c, SESSION_COOKIE);
   const authHeader = c.req.header('Authorization');
   const token = extractToken(c, cookieToken);
-  const payload = await verifySessionToken(sessionSecret, token);
+  const payload = await verifySessionToken(sessionSecret, token, 'admin');
   if (!payload) {
     return c.json({ error: 'unauthorized' }, 401);
   }
@@ -102,11 +235,133 @@ adminRoutes.use('*', async (c, next) => {
   await next();
 });
 
+adminRoutes.get('/2fa/status', async (c) => {
+  const security = await getAdminSecurity(c.env.DB).catch(() => null);
+  const enabled = security?.totp_enabled === 1 && Boolean(security.totp_secret);
+  return c.json({
+    totp_enabled: enabled,
+    has_pending_setup: Boolean(security?.totp_pending_secret),
+    recovery_codes_remaining: enabled ? parseRecoveryHashes(security?.recovery_codes_json).length : 0,
+    updated_at: security?.updated_at ?? null,
+  });
+});
+
+adminRoutes.post('/2fa/setup', async (c) => {
+  const secret = generateBase32Secret(20);
+  const now = nowSec();
+  await c.env.DB
+    .prepare(
+      `INSERT INTO admin_security (id, totp_enabled, totp_secret, totp_pending_secret, recovery_codes_json, updated_at)
+       VALUES (1, 0, NULL, ?, '[]', ?)
+       ON CONFLICT(id) DO UPDATE SET totp_pending_secret = excluded.totp_pending_secret, updated_at = excluded.updated_at`
+    )
+    .bind(secret, now)
+    .run();
+
+  const issuer = c.env.APP_NAME ?? 'BNPay';
+  const otpauthUri = buildOtpAuthUri(secret, issuer, 'Admin');
+  return c.json({ secret, otpauth_uri: otpauthUri });
+});
+
+adminRoutes.post('/2fa/enable', async (c) => {
+  let body: { code?: unknown };
+  try {
+    body = await c.req.json<{ code?: unknown }>();
+  } catch {
+    return c.json({ error: 'invalid_json' }, 400);
+  }
+  const code = typeof body.code === 'string' ? body.code.trim() : '';
+  const security = await getAdminSecurity(c.env.DB);
+  const pendingSecret = security?.totp_pending_secret;
+  if (!pendingSecret) {
+    return c.json({ error: 'no_pending_2fa_setup' }, 400);
+  }
+
+  const ok = await verifyTotpCode(pendingSecret, code);
+  if (!ok) {
+    return c.json({ error: 'invalid_2fa_code' }, 400);
+  }
+
+  const recovery = await generateRecoveryCodes(8);
+  const now = nowSec();
+  await c.env.DB
+    .prepare(
+      `UPDATE admin_security
+       SET totp_enabled = 1, totp_secret = ?, totp_pending_secret = NULL, recovery_codes_json = ?, updated_at = ?
+       WHERE id = 1`
+    )
+    .bind(pendingSecret, JSON.stringify(recovery.hashes), now)
+    .run();
+
+  await writeAuditLog(c.env.DB, 'admin', '2fa.enable', 'admin_security', '1');
+  return c.json({
+    ok: true,
+    totp_enabled: true,
+    recovery_codes: recovery.plain,
+  });
+});
+
+adminRoutes.post('/2fa/disable', async (c) => {
+  const adminPassword = c.env.ADMIN_PASSWORD;
+  if (!adminPassword) {
+    return c.json({ error: 'server_secrets_not_configured' }, 503);
+  }
+
+  let body: { password?: unknown; code?: unknown; recovery_code?: unknown };
+  try {
+    body = await c.req.json<{ password?: unknown; code?: unknown; recovery_code?: unknown }>();
+  } catch {
+    return c.json({ error: 'invalid_json' }, 400);
+  }
+
+  const password = typeof body.password === 'string' ? body.password : '';
+  const suppliedHash = await sha256Hex(password);
+  const expectedHash = await sha256Hex(adminPassword);
+  if (!password || !timingSafeEqual(suppliedHash, expectedHash)) {
+    return c.json({ error: 'invalid_credentials' }, 401);
+  }
+
+  const security = await getAdminSecurity(c.env.DB);
+  if (!security || security.totp_enabled !== 1 || !security.totp_secret) {
+    return c.json({ ok: true, totp_enabled: false });
+  }
+
+  const otpCode = typeof body.code === 'string' ? body.code.trim() : '';
+  const recoveryCode = typeof body.recovery_code === 'string' ? body.recovery_code.trim() : '';
+  let verified = false;
+  if (otpCode) {
+    verified = await verifyTotpCode(security.totp_secret, otpCode);
+  } else if (recoveryCode) {
+    const consumed = await consumeRecoveryCode(recoveryCode, parseRecoveryHashes(security.recovery_codes_json));
+    verified = consumed.matched;
+  }
+  if (!verified) {
+    return c.json({ error: 'invalid_2fa_code' }, 401);
+  }
+
+  await c.env.DB
+    .prepare(
+      `UPDATE admin_security
+       SET totp_enabled = 0, totp_secret = NULL, totp_pending_secret = NULL, recovery_codes_json = '[]', updated_at = ?
+       WHERE id = 1`
+    )
+    .bind(nowSec())
+    .run();
+
+  await writeAuditLog(c.env.DB, 'admin', '2fa.disable', 'admin_security', '1');
+  return c.json({ ok: true, totp_enabled: false });
+});
+
 adminRoutes.get('/dashboard', async (c) => {
   const now = nowSec();
-  const startOfDay = Math.floor(new Date().setUTCHours(0, 0, 0, 0) / 1000);
-  const d = new Date();
-  const startOfMonth = Math.floor(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1) / 1000);
+  // Compute day & month boundaries in Bangladesh Time (Asia/Dhaka, UTC+6)
+  const bdNow = new Date((now + BD_OFFSET_SEC) * 1000);
+  const startOfDay = Math.floor(
+    Date.UTC(bdNow.getUTCFullYear(), bdNow.getUTCMonth(), bdNow.getUTCDate()) / 1000
+  ) - BD_OFFSET_SEC;
+  const startOfMonth = Math.floor(
+    Date.UTC(bdNow.getUTCFullYear(), bdNow.getUTCMonth(), 1) / 1000
+  ) - BD_OFFSET_SEC;
 
   const [todayRes, monthRes, countsRes, devicesRes] = await Promise.all([
     c.env.DB
@@ -246,7 +501,9 @@ adminRoutes.get('/payments', async (c) => {
 adminRoutes.get('/projects', async (c) => {
   const rows = await c.env.DB
     .prepare(
-      'SELECT id, name, brand_name, logo_url, api_key_prefix, webhook_url, allowed_redirect_domains, enabled, created_at, updated_at FROM projects ORDER BY created_at DESC'
+      `SELECT id, name, brand_name, logo_url, api_key_prefix, webhook_url, allowed_redirect_domains,
+              default_redirect_url, bkash_enabled, nagad_enabled, enabled, created_at, updated_at
+       FROM projects ORDER BY created_at DESC`
     )
     .all<Omit<ProjectRow, 'api_key_hash' | 'webhook_secret'>>();
   return c.json({ projects: rows.results ?? [] });
@@ -271,6 +528,25 @@ adminRoutes.post('/projects', async (c) => {
   const allowedDomains =
     typeof body.allowed_redirect_domains === 'string' ? body.allowed_redirect_domains.trim().slice(0, 500) : '';
 
+  const defaultRedirectUrl =
+    typeof body.default_redirect_url === 'string' && body.default_redirect_url.trim()
+      ? body.default_redirect_url.trim()
+      : null;
+  if (defaultRedirectUrl) {
+    if (!defaultRedirectUrl.startsWith('https://')) {
+      return c.json({ error: 'default_redirect_url_must_be_https' }, 400);
+    }
+    if (allowedDomains && !isAllowedRedirectUrl(defaultRedirectUrl, allowedDomains)) {
+      return c.json({ error: 'redirect_domain_not_allowed' }, 400);
+    }
+  }
+
+  const bkashEnabled = typeof body.bkash_enabled === 'boolean' ? (body.bkash_enabled ? 1 : 0) : 1;
+  const nagadEnabled = typeof body.nagad_enabled === 'boolean' ? (body.nagad_enabled ? 1 : 0) : 1;
+  if (bkashEnabled === 0 && nagadEnabled === 0) {
+    return c.json({ error: 'at_least_one_method_required' }, 400);
+  }
+
   const { fullKey, prefix } = generateApiKey();
   const apiKeyHash = await sha256Hex(fullKey);
   const webhookSecret = `whsec_${randomHex(24)}`;
@@ -280,13 +556,34 @@ adminRoutes.post('/projects', async (c) => {
   await c.env.DB
     .prepare(
       `INSERT INTO projects
-        (id, name, brand_name, logo_url, api_key_prefix, api_key_hash, webhook_url, webhook_secret, allowed_redirect_domains, enabled, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+        (id, name, brand_name, logo_url, api_key_prefix, api_key_hash, webhook_url, webhook_secret,
+         allowed_redirect_domains, default_redirect_url, bkash_enabled, nagad_enabled, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
     )
-    .bind(id, name, brandName, logoUrl, prefix, apiKeyHash, webhookUrl, webhookSecret, allowedDomains, now, now)
+    .bind(
+      id,
+      name,
+      brandName,
+      logoUrl,
+      prefix,
+      apiKeyHash,
+      webhookUrl,
+      webhookSecret,
+      allowedDomains,
+      defaultRedirectUrl,
+      bkashEnabled,
+      nagadEnabled,
+      now,
+      now
+    )
     .run();
 
-  await writeAuditLog(c.env.DB, 'admin', 'project.create', 'project', id, { name, brand_name: brandName });
+  await writeAuditLog(c.env.DB, 'admin', 'project.create', 'project', id, {
+    name,
+    brand_name: brandName,
+    bkash_enabled: bkashEnabled,
+    nagad_enabled: nagadEnabled,
+  });
 
   // Return plaintext API key and webhook secret ONCE on creation
   return c.json(
@@ -300,6 +597,9 @@ adminRoutes.post('/projects', async (c) => {
       webhook_url: webhookUrl,
       webhook_secret: webhookSecret,
       allowed_redirect_domains: allowedDomains,
+      default_redirect_url: defaultRedirectUrl,
+      bkash_enabled: bkashEnabled,
+      nagad_enabled: nagadEnabled,
       enabled: 1,
     },
     201
@@ -355,16 +655,58 @@ adminRoutes.patch('/projects/:id', async (c) => {
     typeof body.allowed_redirect_domains === 'string'
       ? body.allowed_redirect_domains.trim().slice(0, 500)
       : existing.allowed_redirect_domains;
+  const defaultRedirectUrl =
+    body.default_redirect_url === null
+      ? null
+      : typeof body.default_redirect_url === 'string'
+        ? body.default_redirect_url.trim() || null
+        : (existing.default_redirect_url ?? null);
+  if (defaultRedirectUrl) {
+    if (!defaultRedirectUrl.startsWith('https://')) {
+      return c.json({ error: 'default_redirect_url_must_be_https' }, 400);
+    }
+    if (allowedDomains && !isAllowedRedirectUrl(defaultRedirectUrl, allowedDomains)) {
+      return c.json({ error: 'redirect_domain_not_allowed' }, 400);
+    }
+  }
+  const bkashEnabled =
+    typeof body.bkash_enabled === 'boolean' ? (body.bkash_enabled ? 1 : 0) : (existing.bkash_enabled ?? 1);
+  const nagadEnabled =
+    typeof body.nagad_enabled === 'boolean' ? (body.nagad_enabled ? 1 : 0) : (existing.nagad_enabled ?? 1);
+  if (bkashEnabled === 0 && nagadEnabled === 0) {
+    return c.json({ error: 'at_least_one_method_required' }, 400);
+  }
   const enabled = typeof body.enabled === 'boolean' ? (body.enabled ? 1 : 0) : existing.enabled;
 
   await c.env.DB
     .prepare(
-      'UPDATE projects SET name = ?, brand_name = ?, logo_url = ?, webhook_url = ?, allowed_redirect_domains = ?, enabled = ?, updated_at = ? WHERE id = ?'
+      `UPDATE projects
+       SET name = ?, brand_name = ?, logo_url = ?, webhook_url = ?, allowed_redirect_domains = ?,
+           default_redirect_url = ?, bkash_enabled = ?, nagad_enabled = ?, enabled = ?, updated_at = ?
+       WHERE id = ?`
     )
-    .bind(name, brandName, logoUrl, webhookUrl, allowedDomains, enabled, nowSec(), id)
+    .bind(
+      name,
+      brandName,
+      logoUrl,
+      webhookUrl,
+      allowedDomains,
+      defaultRedirectUrl,
+      bkashEnabled,
+      nagadEnabled,
+      enabled,
+      nowSec(),
+      id
+    )
     .run();
 
-  await writeAuditLog(c.env.DB, 'admin', 'project.update', 'project', id, { name, brand_name: brandName, enabled });
+  await writeAuditLog(c.env.DB, 'admin', 'project.update', 'project', id, {
+    name,
+    brand_name: brandName,
+    bkash_enabled: bkashEnabled,
+    nagad_enabled: nagadEnabled,
+    enabled,
+  });
   return c.json({ ok: true, id });
 });
 
@@ -482,6 +824,107 @@ adminRoutes.get('/webhook-logs', async (c) => {
 adminRoutes.get('/parser-rules', async (c) => {
   const rows = await c.env.DB
     .prepare('SELECT * FROM sms_parser_rules ORDER BY method ASC, id ASC')
-    .all();
+    .all<SmsParserRuleRow>();
   return c.json({ rules: rows.results ?? [] });
+});
+
+adminRoutes.put('/parser-rules/:id', async (c) => {
+  const id = c.req.param('id');
+  const existing = await c.env.DB
+    .prepare('SELECT * FROM sms_parser_rules WHERE id = ?')
+    .bind(id)
+    .first<SmsParserRuleRow>();
+  if (!existing) return c.json({ error: 'rule_not_found' }, 404);
+
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const senderPattern =
+    typeof body.sender_pattern === 'string' && body.sender_pattern.trim()
+      ? body.sender_pattern.trim().slice(0, 200)
+      : existing.sender_pattern;
+  const bodyRegex =
+    typeof body.body_regex === 'string' && body.body_regex.trim()
+      ? body.body_regex.trim().slice(0, 800)
+      : existing.body_regex;
+  const amountGroup =
+    typeof body.amount_group === 'number' && Number.isInteger(body.amount_group) && body.amount_group >= 1
+      ? Math.min(body.amount_group, 10)
+      : existing.amount_group;
+  const trxIdGroup =
+    typeof body.trx_id_group === 'number' && Number.isInteger(body.trx_id_group) && body.trx_id_group >= 1
+      ? Math.min(body.trx_id_group, 10)
+      : existing.trx_id_group;
+  const rejectKeywords =
+    typeof body.reject_keywords === 'string'
+      ? body.reject_keywords.trim().slice(0, 500)
+      : existing.reject_keywords;
+  const enabled = typeof body.enabled === 'boolean' ? (body.enabled ? 1 : 0) : existing.enabled;
+  const notes =
+    body.notes === null
+      ? null
+      : typeof body.notes === 'string'
+        ? body.notes.trim().slice(0, 300) || null
+        : existing.notes;
+
+  // Validate regex syntax before saving
+  try {
+    new RegExp(senderPattern, 'i');
+    new RegExp(bodyRegex, 'is');
+  } catch {
+    return c.json({ error: 'invalid_regex_pattern' }, 400);
+  }
+
+  await c.env.DB
+    .prepare(
+      `UPDATE sms_parser_rules
+       SET sender_pattern = ?, body_regex = ?, amount_group = ?, trx_id_group = ?,
+           reject_keywords = ?, enabled = ?, notes = ?, updated_at = ?
+       WHERE id = ?`
+    )
+    .bind(senderPattern, bodyRegex, amountGroup, trxIdGroup, rejectKeywords, enabled, notes, nowSec(), id)
+    .run();
+
+  await writeAuditLog(c.env.DB, 'admin', 'parser_rule.update', 'sms_parser_rule', id, { enabled });
+  return c.json({ ok: true, id });
+});
+
+adminRoutes.post('/parser-rules/test', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    sender?: unknown;
+    body?: unknown;
+    rule?: Record<string, unknown>;
+  };
+  const sender = typeof body.sender === 'string' ? body.sender.trim() : '';
+  const smsBody = typeof body.body === 'string' ? body.body : '';
+  if (!sender || !smsBody) {
+    return c.json({ error: 'sender_and_body_required' }, 400);
+  }
+
+  let rules: SmsParserRuleRow[];
+  if (body.rule && typeof body.rule === 'object') {
+    const r = body.rule;
+    const method = r.method === 'bkash' || r.method === 'nagad' ? r.method : 'bkash';
+    rules = [
+      {
+        id: 'preview',
+        method,
+        name: 'Preview Rule',
+        sender_pattern: typeof r.sender_pattern === 'string' ? r.sender_pattern : `^${method}$`,
+        body_regex: typeof r.body_regex === 'string' ? r.body_regex : '',
+        amount_group: typeof r.amount_group === 'number' ? r.amount_group : 1,
+        trx_id_group: typeof r.trx_id_group === 'number' ? r.trx_id_group : 2,
+        reject_keywords: typeof r.reject_keywords === 'string' ? r.reject_keywords : '',
+        enabled: 1,
+        notes: null,
+        updated_at: nowSec(),
+      },
+    ];
+  } else {
+    const res = await c.env.DB
+      .prepare('SELECT * FROM sms_parser_rules WHERE enabled = 1 ORDER BY method ASC, id ASC')
+      .all<SmsParserRuleRow>();
+    rules = res.results ?? [];
+  }
+
+  const parsed = parseIncomingSms(sender, smsBody, rules);
+  return c.json({ result: parsed });
 });

@@ -52,8 +52,20 @@ v1Routes.post('/orders', async (c) => {
     return c.json({ error: 'invalid_amount', detail: 'Amount must be between 1.00 BDT and 500,000.00 BDT' }, 400);
   }
 
+  const bkashEnabled = (project.bkash_enabled ?? 1) === 1;
+  const nagadEnabled = (project.nagad_enabled ?? 1) === 1;
+  if (!bkashEnabled && !nagadEnabled) {
+    return c.json({ error: 'no_payment_method_enabled' }, 400);
+  }
+
   const method =
     body.method === 'bkash' || body.method === 'nagad' ? body.method : null;
+  if (method === 'bkash' && !bkashEnabled) {
+    return c.json({ error: 'method_disabled_for_project' }, 400);
+  }
+  if (method === 'nagad' && !nagadEnabled) {
+    return c.json({ error: 'method_disabled_for_project' }, 400);
+  }
 
   const externalRef =
     typeof body.external_ref === 'string' ? body.external_ref.trim().slice(0, 120) : null;
@@ -67,6 +79,11 @@ v1Routes.post('/orders', async (c) => {
       return c.json({ error: 'redirect_domain_not_allowed' }, 400);
     }
     redirectUrl = candidate;
+  } else if (project.default_redirect_url && project.default_redirect_url.trim()) {
+    const fallback = project.default_redirect_url.trim();
+    if (isAllowedRedirectUrl(fallback, project.allowed_redirect_domains)) {
+      redirectUrl = fallback;
+    }
   }
 
   const metadata =

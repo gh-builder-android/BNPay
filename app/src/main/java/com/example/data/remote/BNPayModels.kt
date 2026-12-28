@@ -22,6 +22,24 @@ data class PingResult(
     val error: String? = null
 )
 
+data class AdminLoginResult(
+    val token: String? = null,
+    val requires2fa: Boolean = false,
+    val tempToken: String? = null,
+    val totpEnabled: Boolean = false,
+    val recommend2fa: Boolean = false
+)
+
+data class TwoFaStatus(
+    val totpEnabled: Boolean = false,
+    val recoveryCodesRemaining: Int = 0
+)
+
+data class TwoFaSetupResult(
+    val secret: String,
+    val otpAuthUri: String
+)
+
 data class AdminDashboard(
     val todayPoisha: Long,
     val todayOrders: Int,
@@ -65,6 +83,9 @@ data class AdminProject(
     val apiKeyPrefix: String,
     val webhookUrl: String?,
     val allowedRedirectDomains: String,
+    val defaultRedirectUrl: String?,
+    val bkashEnabled: Boolean,
+    val nagadEnabled: Boolean,
     val enabled: Boolean
 )
 
@@ -100,6 +121,35 @@ data class AdminSettings(
     val nagadType: String,
     val orderExpiryMinutes: Int,
     val smsWindowBeforeMinutes: Int
+)
+
+data class ParserRule(
+    val id: String,
+    val method: String,
+    val name: String,
+    val senderPattern: String,
+    val bodyRegex: String,
+    val amountGroup: Int,
+    val trxIdGroup: Int,
+    val rejectKeywords: String,
+    val enabled: Boolean,
+    val notes: String?
+)
+
+data class ParserTestResult(
+    val accepted: Boolean,
+    val method: String? = null,
+    val amountPoisha: Long? = null,
+    val trxId: String? = null,
+    val reason: String? = null
+)
+
+data class AdminLogItem(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val status: String,
+    val createdAtSec: Long
 )
 
 sealed class ApiResult<out T> {

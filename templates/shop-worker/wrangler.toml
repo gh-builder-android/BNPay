@@ -1,0 +1,24 @@
+# এখানে নিজের কাস্টম Worker নাম দিন (একই টেমপ্লেট দিয়ে একাধিক প্রজেক্ট চালাতে শুধু নাম বদলান)
+name = "my-bnpay-shop"
+main = "src/worker.js"
+compatibility_date = "2025-02-01"
+compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[vars]
+# আপনার BNPay Gateway URL
+BNPAY_URL = "https://your-bnpay-gateway.workers.dev"
+# আপনার ওয়েবসাইটের URL (CORS ও redirect এর জন্য)
+SITE_URL = "https://my-bnpay-shop.your-subdomain.workers.dev"
+
+# ঐচ্ছিক: অর্ডার স্ট্যাটাস ও ডুপ্লিকেট ওয়েবহুক ঠেকাতে KV ব্যবহার করতে চাইলে নিচের লাইনগুলো আনকমেন্ট করুন
+# [[kv_namespaces]]
+# binding = "ORDERS"
+# id = "YOUR_KV_NAMESPACE_ID"
+
+# গোপন কী (Wrangler secret বা GitHub Secrets হিসেবে দিন):
+# BNPAY_API_KEY
+# BNPAY_WEBHOOK_SECRET

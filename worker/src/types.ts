@@ -32,6 +32,9 @@ export interface ProjectRow {
   webhook_url: string | null;
   webhook_secret: string | null;
   allowed_redirect_domains: string;
+  default_redirect_url?: string | null;
+  bkash_enabled?: number;
+  nagad_enabled?: number;
   enabled: number;
   created_at: number;
   updated_at: number;
@@ -108,5 +111,14 @@ export interface WebhookLogRow {
   next_retry_at: number | null;
   delivered: number;
   created_at: number;
+  updated_at: number;
+}
+
+export interface AdminSecurityRow {
+  id: number;
+  totp_enabled: number;
+  totp_secret: string | null;
+  pending_totp_secret: string | null;
+  recovery_hashes_json: string;
   updated_at: number;
 }

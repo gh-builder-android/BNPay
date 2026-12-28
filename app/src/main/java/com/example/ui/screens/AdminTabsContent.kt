@@ -21,6 +21,8 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.Storefront
@@ -227,8 +229,19 @@ internal fun LazyListScope.adminPaymentsItems(state: AdminUiState) {
 
 internal fun LazyListScope.adminProjectsItems(
     state: AdminUiState,
-    onCreate: (String, String, String, String, String) -> Unit,
+    onCreate: (
+        name: String,
+        brandName: String,
+        logoUrl: String,
+        webhookUrl: String,
+        allowedDomains: String,
+        defaultRedirectUrl: String,
+        bkashEnabled: Boolean,
+        nagadEnabled: Boolean
+    ) -> Unit,
     onToggle: (String, Boolean) -> Unit,
+    onUpdateMethods: (projectId: String, bkashEnabled: Boolean, nagadEnabled: Boolean) -> Unit,
+    onRotateKey: (projectId: String, projectName: String) -> Unit,
     onClearCreated: () -> Unit,
     onMessage: (String) -> Unit
 ) {
@@ -238,6 +251,9 @@ internal fun LazyListScope.adminProjectsItems(
         var logo by remember { mutableStateOf("") }
         var webhook by remember { mutableStateOf("") }
         var domains by remember { mutableStateOf("") }
+        var defaultRedirect by remember { mutableStateOf("") }
+        var bkashOn by remember { mutableStateOf(true) }
+        var nagadOn by remember { mutableStateOf(true) }
 
         Surface(
             modifier = Modifier.fillMaxWidth(),
@@ -251,12 +267,17 @@ internal fun LazyListScope.adminProjectsItems(
                 OutlinedTextField(value = brand, onValueChange = { brand = it }, label = { Text("পেমেন্ট পেজের ব্র্যান্ড নাম (ঐচ্ছিক)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(value = logo, onValueChange = { logo = it }, label = { Text("লোগো HTTPS URL (ঐচ্ছিক)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(value = webhook, onValueChange = { webhook = it }, label = { Text("Webhook HTTPS URL (ঐচ্ছিক)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = domains, onValueChange = { domains = it }, label = { Text("Redirect ডোমেইন (কমা দিয়ে)") }, placeholder = { Text("example.com") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = defaultRedirect, onValueChange = { defaultRedirect = it }, label = { Text("ডিফল্ট Redirect HTTPS URL (ঐচ্ছিক)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = domains, onValueChange = { domains = it }, label = { Text("Redirect ডোমেইন (কমা দিয়ে)") }, placeholder = { Text("example.com") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = bkashOn, onClick = { bkashOn = !bkashOn }, label = { Text("বিকাশ চালু") })
+                    FilterChip(selected = nagadOn, onClick = { nagadOn = !nagadOn }, label = { Text("নগদ চালু") })
+                }
                 Button(
                     onClick = {
                         if (name.isNotBlank()) {
-                            onCreate(name, brand, logo, webhook, domains)
-                            name = ""; brand = ""; logo = ""; webhook = ""; domains = ""
+                            onCreate(name, brand, logo, webhook, domains, defaultRedirect, bkashOn, nagadOn)
+                            name = ""; brand = ""; logo = ""; webhook = ""; domains = ""; defaultRedirect = ""
                         }
                     },
                     modifier = Modifier.fillMaxWidth().testTag("create_project_button")
@@ -280,7 +301,9 @@ internal fun LazyListScope.adminProjectsItems(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("একবারের API Key (এখনই কপি করুন!)", style = MaterialTheme.typography.titleMedium, color = EmeraldPrimary)
                     CopyableMonoBox("API Key", created.apiKey, onMessage)
-                    CopyableMonoBox("Webhook Secret", created.webhookSecret, onMessage)
+                    if (created.webhookSecret.isNotBlank()) {
+                        CopyableMonoBox("Webhook Secret", created.webhookSecret, onMessage)
+                    }
                     TextButton(onClick = onClearCreated) { Text("বুঝেছি, বন্ধ করুন") }
                 }
             }
@@ -292,7 +315,7 @@ internal fun LazyListScope.adminProjectsItems(
             EmptyStatePanel(
                 icon = Icons.Outlined.Storefront,
                 title = "কোনো প্রজেক্ট নেই",
-                description = "প্রতিটি ওয়েবসাইট বা অ্যাপের জন্য আলাদা API Key, ব্র্যান্ড নাম ও লোগো তৈরি করতে পারেন।"
+                description = "প্রতিটি ওয়েবসাইট বা অ্যাপের জন্য আলাদা API Key, ব্র্যান্ড নাম, পেমেন্ট মাধ্যম ও লোগো তৈরি করতে পারেন।"
             )
         }
     } else {
@@ -303,41 +326,73 @@ internal fun LazyListScope.adminProjectsItems(
                 color = MaterialTheme.colorScheme.surface,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
             ) {
-                Row(
-                    modifier = Modifier.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    if (!project.logoUrl.isNullOrBlank()) {
-                        AsyncImage(
-                            model = project.logoUrl,
-                            contentDescription = project.brandName ?: project.name,
-                            modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp))
-                        )
-                    } else {
-                        Box(
-                            modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)).background(EmeraldPrimary.copy(alpha = 0.16f)),
-                            contentAlignment = Alignment.Center
-                        ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        if (!project.logoUrl.isNullOrBlank()) {
+                            AsyncImage(
+                                model = project.logoUrl,
+                                contentDescription = project.brandName ?: project.name,
+                                modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp))
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)).background(EmeraldPrimary.copy(alpha = 0.16f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    (project.brandName ?: project.name).take(1).uppercase(),
+                                    color = EmeraldPrimary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(project.name, style = MaterialTheme.typography.titleMedium)
                             Text(
-                                (project.brandName ?: project.name).take(1).uppercase(),
-                                color = EmeraldPrimary,
-                                fontWeight = FontWeight.Bold
+                                "ব্র্যান্ড: ${project.brandName ?: "মূল সেটিংস"} · ${project.apiKeyPrefix}…",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TextMuted
+                            )
+                            if (!project.defaultRedirectUrl.isNullOrBlank()) {
+                                Text(
+                                    "Redirect: ${project.defaultRedirectUrl}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextMuted,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = project.enabled,
+                            onCheckedChange = { onToggle(project.id, it) }
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(
+                                selected = project.bkashEnabled,
+                                onClick = { onUpdateMethods(project.id, !project.bkashEnabled, project.nagadEnabled) },
+                                label = { Text("bKash") }
+                            )
+                            FilterChip(
+                                selected = project.nagadEnabled,
+                                onClick = { onUpdateMethods(project.id, project.bkashEnabled, !project.nagadEnabled) },
+                                label = { Text("Nagad") }
                             )
                         }
+                        OutlinedButton(onClick = { onRotateKey(project.id, project.name) }) {
+                            Icon(Icons.Filled.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Key বদল")
+                        }
                     }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(project.name, style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "ব্র্যান্ড: ${project.brandName ?: "মূল সেটিংস"} · ${project.apiKeyPrefix}…",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = TextMuted
-                        )
-                    }
-                    Switch(
-                        checked = project.enabled,
-                        onCheckedChange = { onToggle(project.id, it) }
-                    )
                 }
             }
         }
@@ -347,6 +402,7 @@ internal fun LazyListScope.adminProjectsItems(
 internal fun LazyListScope.adminDevicesItems(
     state: AdminUiState,
     onCreate: (String) -> Unit,
+    onPairOnThisPhone: (com.example.data.remote.CreatedDeviceResult) -> Unit,
     onRevoke: (String) -> Unit,
     onClearCreated: () -> Unit,
     onMessage: (String) -> Unit
@@ -360,7 +416,7 @@ internal fun LazyListScope.adminDevicesItems(
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("নতুন SMS ফরোয়ার্ডার ফোন যুক্ত করুন", style = MaterialTheme.typography.titleMedium)
+                Text("নতুন SMS ফরোয়ার্ডার ফোন যুক্ত করুন", style = MaterialTheme.typography.titleMedium)
                 OutlinedTextField(
                     value = devName,
                     onValueChange = { devName = it },
@@ -398,6 +454,14 @@ internal fun LazyListScope.adminDevicesItems(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text("এই QR কোডটি শুধু একবার দেখাবে", style = MaterialTheme.typography.titleMedium, color = EmeraldPrimary)
+                    Button(
+                        onClick = { onPairOnThisPhone(created) },
+                        modifier = Modifier.fillMaxWidth().testTag("pair_this_phone_button")
+                    ) {
+                        Icon(Icons.Filled.PhoneAndroid, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("এই ফোনেই যুক্ত করুন (১-ট্যাপ)")
+                    }
                     bitmap?.let {
                         Surface(color = Color.White, shape = RoundedCornerShape(12.dp)) {
                             Image(
@@ -470,8 +534,11 @@ internal fun LazyListScope.adminSettingsItems(
         var bizName by remember(current) { mutableStateOf(current.businessName) }
         var logoUrl by remember(current) { mutableStateOf(current.logoUrl.orEmpty()) }
         var bkash by remember(current) { mutableStateOf(current.bkashNumber) }
+        var bkashType by remember(current) { mutableStateOf(current.bkashType.ifBlank { "Personal" }) }
         var nagad by remember(current) { mutableStateOf(current.nagadNumber) }
+        var nagadType by remember(current) { mutableStateOf(current.nagadType.ifBlank { "Personal" }) }
         var expiry by remember(current) { mutableStateOf(current.orderExpiryMinutes.toString()) }
+        val walletTypes = listOf("Personal", "Merchant", "Agent")
 
         Surface(
             modifier = Modifier.fillMaxWidth(),
@@ -484,8 +551,18 @@ internal fun LazyListScope.adminSettingsItems(
                 OutlinedTextField(value = bizName, onValueChange = { bizName = it }, label = { Text("ব্যবসার নাম") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(value = logoUrl, onValueChange = { logoUrl = it }, label = { Text("লোগো HTTPS URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(value = bkash, onValueChange = { bkash = it }, label = { Text("বিকাশ নম্বর") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    walletTypes.forEach { t ->
+                        FilterChip(selected = bkashType.equals(t, true), onClick = { bkashType = t }, label = { Text(t) })
+                    }
+                }
                 OutlinedTextField(value = nagad, onValueChange = { nagad = it }, label = { Text("নগদ নম্বর") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = expiry, onValueChange = { expiry = it }, label = { Text("অর্ডারের মেয়াদ (মিনিট)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    walletTypes.forEach { t ->
+                        FilterChip(selected = nagadType.equals(t, true), onClick = { nagadType = t }, label = { Text(t) })
+                    }
+                }
+                OutlinedTextField(value = expiry, onValueChange = { expiry = it }, label = { Text("অর্ডারের মেয়াদ (মিনিট)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Button(
                     onClick = {
                         onSave(
@@ -493,7 +570,9 @@ internal fun LazyListScope.adminSettingsItems(
                                 businessName = bizName,
                                 logoUrl = logoUrl.takeIf { it.isNotBlank() },
                                 bkashNumber = bkash,
+                                bkashType = bkashType,
                                 nagadNumber = nagad,
+                                nagadType = nagadType,
                                 orderExpiryMinutes = expiry.toIntOrNull()?.coerceIn(5, 1440) ?: 30
                             )
                         )

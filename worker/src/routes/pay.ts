@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { normalizeTrxId, nowSec } from '../crypto';
 import { getSettings, submitOrderTrxId } from '../matching';
-import { checkRateLimit, isSafeHttpOrHttpsUrl } from '../security';
+import { checkRateLimit, isAllowedRedirectUrl, isSafeHttpOrHttpsUrl } from '../security';
 import { deliverWebhookById } from '../webhooks';
 import type { Env, OrderRow, ProjectRow } from '../types';
 
@@ -29,18 +29,45 @@ payRoutes.get('/:id/status', async (c) => {
     status = 'expired';
   }
 
-  const [project, settings] = await Promise.all([
+  const [project, settings, onlineDevice] = await Promise.all([
     c.env.DB
-      .prepare('SELECT name, brand_name, logo_url FROM projects WHERE id = ? LIMIT 1')
+      .prepare(
+        'SELECT name, brand_name, logo_url, bkash_enabled, nagad_enabled, default_redirect_url, allowed_redirect_domains FROM projects WHERE id = ? LIMIT 1'
+      )
       .bind(order.project_id)
-      .first<Pick<ProjectRow, 'name' | 'brand_name' | 'logo_url'>>(),
+      .first<
+        Pick<
+          ProjectRow,
+          | 'name'
+          | 'brand_name'
+          | 'logo_url'
+          | 'bkash_enabled'
+          | 'nagad_enabled'
+          | 'default_redirect_url'
+          | 'allowed_redirect_domains'
+        >
+      >(),
     getSettings(c.env.DB),
+    c.env.DB
+      .prepare('SELECT id FROM devices WHERE revoked = 0 AND last_seen_at IS NOT NULL AND last_seen_at >= ? LIMIT 1')
+      .bind(now - 600)
+      .first<{ id: string }>(),
   ]);
 
   // Per-project brand_name / logo_url with fallback to global settings
   const effectiveBrandName = project?.brand_name?.trim() || settings.business_name;
   const candidateLogo = project?.logo_url?.trim() || settings.logo_url?.trim() || null;
   const effectiveLogoUrl = isSafeHttpOrHttpsUrl(candidateLogo, true) ? candidateLogo : null;
+
+  const projectBkashEnabled = (project?.bkash_enabled ?? 1) === 1;
+  const projectNagadEnabled = (project?.nagad_enabled ?? 1) === 1;
+
+  const effectiveRedirect =
+    order.redirect_url ||
+    (project?.default_redirect_url &&
+    isAllowedRedirectUrl(project.default_redirect_url, project.allowed_redirect_domains)
+      ? project.default_redirect_url
+      : null);
 
   return c.json({
     id: order.id,
@@ -51,16 +78,20 @@ payRoutes.get('/:id/status', async (c) => {
     method: order.method,
     status,
     trx_id: order.trx_id,
-    redirect_url: status === 'paid' ? order.redirect_url : null,
+    redirect_url: status === 'paid' ? effectiveRedirect : null,
     expires_at: order.expires_at,
+    server_time: now,
     paid_at: order.paid_at,
+    forwarder_online: Boolean(onlineDevice),
     methods: {
-      bkash: settings.bkash_number
-        ? { number: settings.bkash_number, type: settings.bkash_type }
-        : null,
-      nagad: settings.nagad_number
-        ? { number: settings.nagad_number, type: settings.nagad_type }
-        : null,
+      bkash:
+        settings.bkash_number && projectBkashEnabled
+          ? { number: settings.bkash_number, type: settings.bkash_type }
+          : null,
+      nagad:
+        settings.nagad_number && projectNagadEnabled
+          ? { number: settings.nagad_number, type: settings.nagad_type }
+          : null,
     },
   });
 });
@@ -88,12 +119,48 @@ payRoutes.post('/:id/submit', async (c) => {
   const trxId = typeof body.trx_id === 'string' ? normalizeTrxId(body.trx_id) : '';
   const customerPhone =
     typeof body.customer_phone === 'string' ? body.customer_phone.trim().slice(0, 32) : undefined;
+  const referrer =
+    typeof body.referrer === 'string' ? body.referrer.trim().slice(0, 500) : '';
 
   if (!method) {
     return c.json({ error: 'invalid_method' }, 400);
   }
   if (trxId.length < 6 || trxId.length > 20) {
     return c.json({ error: 'invalid_trx_id' }, 400);
+  }
+
+  const order = await c.env.DB
+    .prepare('SELECT id, project_id, redirect_url FROM orders WHERE id = ? LIMIT 1')
+    .bind(orderId)
+    .first<Pick<OrderRow, 'id' | 'project_id' | 'redirect_url'>>();
+  if (!order) {
+    return c.json({ error: 'order_not_found' }, 404);
+  }
+
+  const project = await c.env.DB
+    .prepare('SELECT bkash_enabled, nagad_enabled, allowed_redirect_domains FROM projects WHERE id = ? LIMIT 1')
+    .bind(order.project_id)
+    .first<Pick<ProjectRow, 'bkash_enabled' | 'nagad_enabled' | 'allowed_redirect_domains'>>();
+
+  if (project) {
+    const bkashOk = (project.bkash_enabled ?? 1) === 1;
+    const nagadOk = (project.nagad_enabled ?? 1) === 1;
+    if ((method === 'bkash' && !bkashOk) || (method === 'nagad' && !nagadOk)) {
+      return c.json({ error: 'method_disabled_for_project' }, 400);
+    }
+
+    // Store safe HTTPS referrer only if order has no redirect_url and domain is allowlisted
+    if (
+      !order.redirect_url &&
+      referrer &&
+      referrer.startsWith('https://') &&
+      isAllowedRedirectUrl(referrer, project.allowed_redirect_domains)
+    ) {
+      await c.env.DB
+        .prepare('UPDATE orders SET redirect_url = ? WHERE id = ? AND redirect_url IS NULL')
+        .bind(referrer, orderId)
+        .run();
+    }
   }
 
   const result = await submitOrderTrxId(c.env.DB, orderId, method, trxId, customerPhone);

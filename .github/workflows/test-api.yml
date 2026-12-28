@@ -7,8 +7,10 @@ jobs:
       - name: Create test order
         env:
           KEY: ${{ secrets.BNPAY_API_KEY }}
+          BASE_URL: ${{ vars.WORKER_URL || 'https://bnpay-gateway.muhammedomor-dev.workers.dev' }}
         run: |
-          curl -sS -i -X POST https://bnpay-gateway.muhammedomor-dev.workers.dev/api/v1/orders \
+          URL="${BASE_URL%/}"
+          curl --fail-with-body -sS -i -X POST "$URL/api/v1/orders" \
             -H "Authorization: Bearer $KEY" \
             -H "Content-Type: application/json" \
             -d '{"amount":"10.00","external_ref":"TEST-1"}'

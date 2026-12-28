@@ -105,6 +105,7 @@ export async function verifyDeviceHmac(
 
 export interface SessionPayload {
   sub: 'admin';
+  scope?: 'admin' | '2fa_pending';
   iat: number;
   exp: number;
 }
@@ -118,15 +119,23 @@ function fromBase64Url(str: string): string {
   return atob(padded);
 }
 
-export async function signSessionToken(secret: string, ttlSeconds = 60 * 60 * 24 * 7): Promise<string> {
+export async function signSessionToken(
+  secret: string,
+  ttlSeconds = 60 * 60 * 24 * 7,
+  scope: 'admin' | '2fa_pending' = 'admin'
+): Promise<string> {
   const iat = nowSec();
-  const payload: SessionPayload = { sub: 'admin', iat, exp: iat + ttlSeconds };
+  const payload: SessionPayload = { sub: 'admin', scope, iat, exp: iat + ttlSeconds };
   const encodedPayload = toBase64Url(JSON.stringify(payload));
   const sig = await hmacSha256Hex(secret, encodedPayload);
   return `${encodedPayload}.${sig}`;
 }
 
-export async function verifySessionToken(secret: string, token: string | undefined): Promise<SessionPayload | null> {
+export async function verifySessionToken(
+  secret: string,
+  token: string | undefined,
+  requiredScope: 'admin' | '2fa_pending' = 'admin'
+): Promise<SessionPayload | null> {
   if (!token) return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
@@ -137,6 +146,8 @@ export async function verifySessionToken(secret: string, token: string | undefin
   try {
     const parsed = JSON.parse(fromBase64Url(encodedPayload)) as SessionPayload;
     if (parsed.sub !== 'admin' || typeof parsed.exp !== 'number') return null;
+    const tokenScope = parsed.scope ?? 'admin';
+    if (tokenScope !== requiredScope) return null;
     if (parsed.exp < nowSec()) return null;
     return parsed;
   } catch {

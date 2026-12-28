@@ -24,6 +24,7 @@ async function serveWeb(c: Context<{ Bindings: Env }>) {
 
 app.get('/health', (c) => c.json({ ok: true, app: c.env.APP_NAME ?? 'BNPay' }));
 app.get('/admin', serveWeb); // must stay above the admin API routes
+app.get('/admin/', serveWeb);
 
 app.route('/api/v1', v1Routes);
 app.route('/pay', payRoutes);

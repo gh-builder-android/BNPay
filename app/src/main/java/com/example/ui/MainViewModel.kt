@@ -8,6 +8,7 @@ import com.example.data.local.NonSecretConfig
 import com.example.data.local.SmsQueueEntity
 import com.example.data.remote.AdminDashboard
 import com.example.data.remote.AdminDevice
+import com.example.data.remote.AdminLogItem
 import com.example.data.remote.AdminOrder
 import com.example.data.remote.AdminPayment
 import com.example.data.remote.AdminProject
@@ -16,7 +17,14 @@ import com.example.data.remote.ApiResult
 import com.example.data.remote.CreatedDeviceResult
 import com.example.data.remote.CreatedProjectResult
 import com.example.data.remote.PairingPayload
+import com.example.data.remote.ParserRule
+import com.example.data.remote.ParserTestResult
+import com.example.data.remote.TwoFaSetupResult
+import com.example.data.remote.TwoFaStatus
 import com.example.security.UrlValidator
+import com.example.sms.BNPayForegroundService
+import com.example.sms.HeartbeatWorker
+import com.example.sms.QrCodeUtils
 import com.example.sms.SmsSyncWorker
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -28,9 +36,14 @@ import kotlinx.coroutines.launch
 
 data class AdminUiState(
     val isAuthenticated: Boolean = false,
+    val pending2faToken: String? = null,
+    val pending2faServerUrl: String = "",
+    val twoFaStatus: TwoFaStatus = TwoFaStatus(),
+    val twoFaSetup: TwoFaSetupResult? = null,
+    val newRecoveryCodes: List<String> = emptyList(),
     val isLoading: Boolean = false,
     val error: String? = null,
-    val activeSubTab: Int = 0, // 0=Dashboard, 1=Orders, 2=Payments, 3=Projects, 4=Devices, 5=Settings
+    val activeSubTab: Int = 0, // 0=Dash,1=Orders,2=Payments,3=Projects,4=Devices,5=Parser,6=Settings,7=Logs
     val dashboard: AdminDashboard? = null,
     val orders: List<AdminOrder> = emptyList(),
     val orderFilter: String = "",
@@ -39,6 +52,10 @@ data class AdminUiState(
     val projects: List<AdminProject> = emptyList(),
     val devices: List<AdminDevice> = emptyList(),
     val settings: AdminSettings? = null,
+    val parserRules: List<ParserRule> = emptyList(),
+    val parserTestResult: ParserTestResult? = null,
+    val webhookLogs: List<AdminLogItem> = emptyList(),
+    val auditLogs: List<AdminLogItem> = emptyList(),
     val createdProject: CreatedProjectResult? = null,
     val createdDevice: CreatedDeviceResult? = null
 )
@@ -108,8 +125,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setForwarderEnabled(enabled: Boolean) {
         viewModelScope.launch {
             prefs.setForwarderEnabled(enabled)
-            if (enabled) SmsSyncWorker.enqueueNow(getApplication())
-            showMessage(if (enabled) "SMS ফরোয়ার্ডার চালু হয়েছে" else "SMS ফরোয়ার্ডার বন্ধ করা হয়েছে")
+            val app = getApplication<Application>()
+            if (enabled) {
+                SmsSyncWorker.enqueueNow(app)
+                if (_isPaired.value) {
+                    HeartbeatWorker.schedulePeriodic(app)
+                    BNPayForegroundService.start(app)
+                }
+            } else {
+                HeartbeatWorker.cancel(app)
+                BNPayForegroundService.stop(app)
+            }
+            showMessage(if (enabled) "২৪/৭ SMS ফরোয়ার্ডার চালু হয়েছে" else "SMS ফরোয়ার্ডার বন্ধ করা হয়েছে")
         }
     }
 
@@ -124,7 +151,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             prefs.savePairingMeta(normalized, payload.deviceName)
             _deviceId.value = payload.deviceId
             _isPaired.value = true
+            val app = getApplication<Application>()
+            if (prefs.getConfig().forwarderEnabled) {
+                HeartbeatWorker.schedulePeriodic(app)
+                BNPayForegroundService.start(app)
+            }
             pingNow()
+        }
+    }
+
+    fun pairCreatedDeviceOnThisPhone(created: CreatedDeviceResult) {
+        val parsed = QrCodeUtils.parsePairingQr(created.qrPayload)
+        if (parsed != null) {
+            pairDevice(parsed)
+            showMessage("এই ফোনটি ফরোয়ার্ডার হিসেবে যুক্ত হয়েছে ✓")
+            clearCreatedDevice()
+        } else {
+            showMessage("পেয়ারিং ডেটা পড়া যায়নি")
         }
     }
 
@@ -154,7 +197,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             prefs.clearPairingMeta()
             _deviceId.value = ""
             _isPaired.value = false
-            showMessage("ডিভাইস বিচ্ছিন্ন করা হয়েছে")
+            val app = getApplication<Application>()
+            HeartbeatWorker.cancel(app)
+            BNPayForegroundService.stop(app)
+            showMessage("ডিভাইস বিচ্ছিন্ন করা হয়েছে")
         }
     }
 
@@ -176,7 +222,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 SmsSyncWorker.enqueueNow(getApplication())
             } else {
                 prefs.savePingStatus(false, result.error ?: "সংযোগ ব্যর্থ")
-                showMessage(result.error ?: "সার্ভারে যুক্ত হওয়া যায়নি")
+                showMessage(result.error ?: "সার্ভারে যুক্ত হওয়া যায়নি")
             }
         }
     }
@@ -189,11 +235,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearCompletedQueue() {
         viewModelScope.launch {
             queueRepo.clearCompleted()
-            showMessage("সম্পন্ন তালিকা পরিষ্কার হয়েছে")
+            showMessage("সম্পন্ন তালিকা পরিষ্কার হয়েছে")
         }
     }
 
-    // --- Built-in Admin Panel ---
+    // --- Built-in Admin Panel (2FA applies here ONLY, never to SMS Forwarder) ---
 
     fun setAdminSubTab(index: Int) {
         _adminState.update { it.copy(activeSubTab = index, error = null) }
@@ -201,6 +247,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearCreatedProject() = _adminState.update { it.copy(createdProject = null) }
     fun clearCreatedDevice() = _adminState.update { it.copy(createdDevice = null) }
+    fun clear2faSetup() = _adminState.update { it.copy(twoFaSetup = null, newRecoveryCodes = emptyList()) }
+    fun cancel2faChallenge() = _adminState.update { it.copy(pending2faToken = null, error = null) }
 
     fun adminLogin(serverUrl: String, password: String) {
         viewModelScope.launch {
@@ -210,20 +258,113 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             if (password.isBlank()) {
-                _adminState.update { it.copy(error = "অ্যাডমিন পাসওয়ার্ড দিন") }
+                _adminState.update { it.copy(error = "অ্যাডমিন পাসওয়ার্ড দিন") }
                 return@launch
             }
             _adminState.update { it.copy(isLoading = true, error = null) }
             when (val res = api.adminLogin(normalized, password)) {
                 is ApiResult.Success -> {
+                    val data = res.data
                     prefs.saveServerUrl(normalized)
-                    vault.saveAdminToken(res.data)
-                    _adminState.update { it.copy(isAuthenticated = true, isLoading = false, error = null) }
-                    refreshAdminAll()
+                    if (data.requires2fa && !data.tempToken.isNullOrBlank()) {
+                        _adminState.update {
+                            it.copy(
+                                isLoading = false,
+                                pending2faToken = data.tempToken,
+                                pending2faServerUrl = normalized,
+                                error = null
+                            )
+                        }
+                    } else if (!data.token.isNullOrBlank()) {
+                        vault.saveAdminToken(data.token)
+                        _adminState.update {
+                            it.copy(
+                                isAuthenticated = true,
+                                pending2faToken = null,
+                                isLoading = false,
+                                error = null,
+                                twoFaStatus = TwoFaStatus(totpEnabled = data.totpEnabled)
+                            )
+                        }
+                        refreshAdminAll()
+                    } else {
+                        _adminState.update { it.copy(isLoading = false, error = "লগইন রেসপন্স অসম্পূর্ণ") }
+                    }
                 }
                 is ApiResult.Failure -> {
                     _adminState.update { it.copy(isLoading = false, error = res.message) }
                 }
+            }
+        }
+    }
+
+    fun verifyAdmin2fa(code: String, isRecoveryCode: Boolean) {
+        viewModelScope.launch {
+            val state = _adminState.value
+            val tempToken = state.pending2faToken ?: return@launch
+            val base = state.pending2faServerUrl.ifBlank { prefs.getConfig().serverUrl }
+            _adminState.update { it.copy(isLoading = true, error = null) }
+            when (val res = api.verifyAdmin2fa(base, tempToken, code, isRecoveryCode)) {
+                is ApiResult.Success -> {
+                    vault.saveAdminToken(res.data)
+                    _adminState.update {
+                        it.copy(
+                            isAuthenticated = true,
+                            pending2faToken = null,
+                            isLoading = false,
+                            error = null
+                        )
+                    }
+                    refreshAdminAll()
+                }
+                is ApiResult.Failure -> {
+                    _adminState.update { it.copy(isLoading = false, error = "কোডটি সঠিক নয় বা মেয়াদ শেষ") }
+                }
+            }
+        }
+    }
+
+    fun start2faSetup() {
+        viewModelScope.launch {
+            val base = prefs.getConfig().serverUrl
+            val token = vault.getAdminToken() ?: return@launch
+            when (val res = api.setup2fa(base, token)) {
+                is ApiResult.Success -> _adminState.update { it.copy(twoFaSetup = res.data, newRecoveryCodes = emptyList()) }
+                is ApiResult.Failure -> handleAuthFailure(res)
+            }
+        }
+    }
+
+    fun enable2fa(otpCode: String) {
+        viewModelScope.launch {
+            val base = prefs.getConfig().serverUrl
+            val token = vault.getAdminToken() ?: return@launch
+            when (val res = api.enable2fa(base, token, otpCode)) {
+                is ApiResult.Success -> {
+                    _adminState.update {
+                        it.copy(
+                            twoFaSetup = null,
+                            newRecoveryCodes = res.data,
+                            twoFaStatus = TwoFaStatus(totpEnabled = true, recoveryCodesRemaining = res.data.size)
+                        )
+                    }
+                    showMessage("2FA সফলভাবে চালু হয়েছে ✓")
+                }
+                is ApiResult.Failure -> showMessage("কোডটি সঠিক নয় — নতুন ৬ ডিজিট কোড দিন")
+            }
+        }
+    }
+
+    fun disable2fa(password: String, code: String) {
+        viewModelScope.launch {
+            val base = prefs.getConfig().serverUrl
+            val token = vault.getAdminToken() ?: return@launch
+            when (val res = api.disable2fa(base, token, password, code)) {
+                is ApiResult.Success -> {
+                    _adminState.update { it.copy(twoFaStatus = TwoFaStatus(totpEnabled = false, recoveryCodesRemaining = 0)) }
+                    showMessage("2FA নিষ্ক্রিয় করা হয়েছে")
+                }
+                is ApiResult.Failure -> showMessage("পাসওয়ার্ড বা 2FA কোড ভুল")
             }
         }
     }
@@ -259,6 +400,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val projects = api.fetchProjects(base, token)
             val devices = api.fetchDevices(base, token)
             val settings = api.fetchSettings(base, token)
+            val rules = api.fetchParserRules(base, token)
+            val webhookLogs = api.fetchWebhookLogs(base, token)
+            val auditLogs = api.fetchAuditLogs(base, token)
+            val twoFa = api.fetch2faStatus(base, token)
 
             _adminState.update { state ->
                 state.copy(
@@ -268,7 +413,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     payments = (payments as? ApiResult.Success)?.data ?: state.payments,
                     projects = (projects as? ApiResult.Success)?.data ?: state.projects,
                     devices = (devices as? ApiResult.Success)?.data ?: state.devices,
-                    settings = (settings as? ApiResult.Success)?.data ?: state.settings
+                    settings = (settings as? ApiResult.Success)?.data ?: state.settings,
+                    parserRules = (rules as? ApiResult.Success)?.data ?: state.parserRules,
+                    webhookLogs = (webhookLogs as? ApiResult.Success)?.data ?: state.webhookLogs,
+                    auditLogs = (auditLogs as? ApiResult.Success)?.data ?: state.auditLogs,
+                    twoFaStatus = (twoFa as? ApiResult.Success)?.data ?: state.twoFaStatus
                 )
             }
         }
@@ -292,7 +441,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val token = vault.getAdminToken() ?: return@launch
             when (val res = api.approveOrder(base, token, orderId, "Approved from BNPay Android Admin")) {
                 is ApiResult.Success -> {
-                    showMessage("অর্ডার অনুমোদন হয়েছে ✓")
+                    showMessage("অর্ডার অনুমোদন হয়েছে ✓")
                     refreshAdminAll()
                 }
                 is ApiResult.Failure -> handleAuthFailure(res)
@@ -306,7 +455,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val token = vault.getAdminToken() ?: return@launch
             when (val res = api.rejectOrder(base, token, orderId, "Rejected from BNPay Android Admin")) {
                 is ApiResult.Success -> {
-                    showMessage("অর্ডার বাতিল করা হয়েছে")
+                    showMessage("অর্ডার বাতিল করা হয়েছে")
                     refreshAdminAll()
                 }
                 is ApiResult.Failure -> handleAuthFailure(res)
@@ -314,14 +463,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun createProject(name: String, brandName: String, logoUrl: String, webhookUrl: String, allowedDomains: String) {
+    fun createProject(
+        name: String,
+        brandName: String,
+        logoUrl: String,
+        webhookUrl: String,
+        allowedDomains: String,
+        defaultRedirectUrl: String,
+        bkashEnabled: Boolean,
+        nagadEnabled: Boolean
+    ) {
         viewModelScope.launch {
+            if (!bkashEnabled && !nagadEnabled) {
+                showMessage("অন্তত একটি পেমেন্ট মাধ্যম (বিকাশ বা নগদ) চালু রাখুন")
+                return@launch
+            }
             val base = prefs.getConfig().serverUrl
             val token = vault.getAdminToken() ?: return@launch
-            when (val res = api.createProject(base, token, name, brandName, logoUrl, webhookUrl, allowedDomains)) {
+            when (
+                val res = api.createProject(
+                    base, token, name, brandName, logoUrl, webhookUrl,
+                    allowedDomains, defaultRedirectUrl, bkashEnabled, nagadEnabled
+                )
+            ) {
                 is ApiResult.Success -> {
                     _adminState.update { it.copy(createdProject = res.data) }
-                    showMessage("প্রজেক্ট তৈরি হয়েছে — API Key কপি করে নিন")
+                    showMessage("প্রজেক্ট তৈরি হয়েছে — API Key কপি করে নিন")
                     refreshAdminAll()
                 }
                 is ApiResult.Failure -> handleAuthFailure(res)
@@ -340,6 +507,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateProjectMethods(projectId: String, bkashEnabled: Boolean, nagadEnabled: Boolean) {
+        viewModelScope.launch {
+            if (!bkashEnabled && !nagadEnabled) {
+                showMessage("অন্তত একটি পেমেন্ট মাধ্যম চালু থাকতে হবে")
+                return@launch
+            }
+            val base = prefs.getConfig().serverUrl
+            val token = vault.getAdminToken() ?: return@launch
+            when (val res = api.updateProjectMethods(base, token, projectId, bkashEnabled, nagadEnabled)) {
+                is ApiResult.Success -> refreshAdminAll()
+                is ApiResult.Failure -> handleAuthFailure(res)
+            }
+        }
+    }
+
+    fun rotateProjectKey(projectId: String, projectName: String) {
+        viewModelScope.launch {
+            val base = prefs.getConfig().serverUrl
+            val token = vault.getAdminToken() ?: return@launch
+            when (val res = api.rotateProjectKey(base, token, projectId, projectName)) {
+                is ApiResult.Success -> {
+                    _adminState.update { it.copy(createdProject = res.data) }
+                    showMessage("নতুন API Key তৈরি হয়েছে — এখনই কপি করুন")
+                    refreshAdminAll()
+                }
+                is ApiResult.Failure -> handleAuthFailure(res)
+            }
+        }
+    }
+
     fun createDevice(name: String) {
         viewModelScope.launch {
             val base = prefs.getConfig().serverUrl
@@ -347,7 +544,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             when (val res = api.createDevice(base, token, name)) {
                 is ApiResult.Success -> {
                     _adminState.update { it.copy(createdDevice = res.data) }
-                    showMessage("ডিভাইস তৈরি হয়েছে — QR স্ক্যান করুন")
+                    showMessage("ডিভাইস তৈরি হয়েছে — QR স্ক্যান করুন বা এই ফোনে যুক্ত করুন")
                     refreshAdminAll()
                 }
                 is ApiResult.Failure -> handleAuthFailure(res)
@@ -361,7 +558,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val token = vault.getAdminToken() ?: return@launch
             when (val res = api.revokeDevice(base, token, deviceId)) {
                 is ApiResult.Success -> {
-                    showMessage("ডিভাইসের কী বাতিল করা হয়েছে")
+                    showMessage("ডিভাইসের কী বাতিল করা হয়েছে")
                     refreshAdminAll()
                 }
                 is ApiResult.Failure -> handleAuthFailure(res)
@@ -376,9 +573,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             when (val res = api.saveSettings(base, token, settings)) {
                 is ApiResult.Success -> {
                     _adminState.update { it.copy(settings = settings) }
-                    showMessage("সেটিংস সংরক্ষণ হয়েছে ✓")
+                    showMessage("সেটিংস সংরক্ষণ হয়েছে ✓")
                 }
                 is ApiResult.Failure -> handleAuthFailure(res)
+            }
+        }
+    }
+
+    fun testParserSms(sender: String, smsBody: String) {
+        viewModelScope.launch {
+            val base = prefs.getConfig().serverUrl
+            val token = vault.getAdminToken() ?: return@launch
+            when (val res = api.testParserRule(base, token, sender, smsBody)) {
+                is ApiResult.Success -> _adminState.update { it.copy(parserTestResult = res.data) }
+                is ApiResult.Failure -> showMessage("টেস্ট ব্যর্থ: ${res.message}")
+            }
+        }
+    }
+
+    fun updateParserRule(rule: ParserRule) {
+        viewModelScope.launch {
+            val base = prefs.getConfig().serverUrl
+            val token = vault.getAdminToken() ?: return@launch
+            when (val res = api.updateParserRule(base, token, rule)) {
+                is ApiResult.Success -> {
+                    showMessage("পার্সার রুল আপডেট হয়েছে ✓")
+                    refreshAdminAll()
+                }
+                is ApiResult.Failure -> showMessage("Regex সঠিক কিনা যাচাই করুন")
             }
         }
     }

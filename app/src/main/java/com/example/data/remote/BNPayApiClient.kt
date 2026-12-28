@@ -109,7 +109,7 @@ class BNPayApiClient {
 
     // --- Built-in Admin Panel endpoints ---
 
-    suspend fun adminLogin(baseUrl: String, password: String): ApiResult<String> =
+    suspend fun adminLogin(baseUrl: String, password: String): ApiResult<AdminLoginResult> =
         withContext(Dispatchers.IO) {
             val base = safeBase(baseUrl) ?: return@withContext ApiResult.Failure("শুধু HTTPS URL ব্যবহার করুন")
             val body = JSONObject().put("password", password).toString()
@@ -117,8 +117,69 @@ class BNPayApiClient {
                 .url("$base/admin/login")
                 .post(body.toRequestBody(jsonMedia))
                 .build()
-            executeJson(req) { json -> json.getString("token") }
+            executeJson(req) { json ->
+                AdminLoginResult(
+                    token = json.optString("token").takeIf { it.isNotBlank() && it != "null" },
+                    requires2fa = json.optBoolean("requires_2fa", false),
+                    tempToken = json.optString("temp_token").takeIf { it.isNotBlank() && it != "null" },
+                    totpEnabled = json.optBoolean("totp_enabled", false),
+                    recommend2fa = json.optBoolean("recommend_2fa", false)
+                )
+            }
         }
+
+    suspend fun verifyAdmin2fa(
+        baseUrl: String,
+        tempToken: String,
+        code: String,
+        isRecoveryCode: Boolean
+    ): ApiResult<String> = withContext(Dispatchers.IO) {
+        val base = safeBase(baseUrl) ?: return@withContext ApiResult.Failure("শুধু HTTPS URL ব্যবহার করুন")
+        val payload = JSONObject().put("temp_token", tempToken).apply {
+            if (isRecoveryCode) put("recovery_code", code.trim()) else put("code", code.trim())
+        }
+        val req = Request.Builder()
+            .url("$base/admin/login/verify-2fa")
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        executeJson(req) { json -> json.getString("token") }
+    }
+
+    suspend fun fetch2faStatus(baseUrl: String, token: String): ApiResult<TwoFaStatus> =
+        adminGet(baseUrl, token, "/admin/2fa/status") { json ->
+            TwoFaStatus(
+                totpEnabled = json.optBoolean("totp_enabled", false),
+                recoveryCodesRemaining = json.optInt("recovery_codes_remaining", 0)
+            )
+        }
+
+    suspend fun setup2fa(baseUrl: String, token: String): ApiResult<TwoFaSetupResult> =
+        adminPost(baseUrl, token, "/admin/2fa/setup", JSONObject()) { json ->
+            TwoFaSetupResult(
+                secret = json.getString("secret"),
+                otpAuthUri = json.getString("otpauth_uri")
+            )
+        }
+
+    suspend fun enable2fa(baseUrl: String, token: String, otpCode: String): ApiResult<List<String>> =
+        adminPost(baseUrl, token, "/admin/2fa/enable", JSONObject().put("code", otpCode.trim())) { json ->
+            val arr = json.optJSONArray("recovery_codes") ?: JSONArray()
+            buildList {
+                for (i in 0 until arr.length()) add(arr.getString(i))
+            }
+        }
+
+    suspend fun disable2fa(
+        baseUrl: String,
+        token: String,
+        password: String,
+        code: String
+    ): ApiResult<Unit> = adminPost(
+        baseUrl,
+        token,
+        "/admin/2fa/disable",
+        JSONObject().put("password", password).put("code", code.trim())
+    ) {}
 
     suspend fun fetchDashboard(baseUrl: String, token: String): ApiResult<AdminDashboard> =
         adminGet(baseUrl, token, "/admin/dashboard") { json ->
@@ -212,6 +273,9 @@ class BNPayApiClient {
                             apiKeyPrefix = p.optString("api_key_prefix"),
                             webhookUrl = p.optString("webhook_url").takeIf { it.isNotBlank() && it != "null" },
                             allowedRedirectDomains = p.optString("allowed_redirect_domains"),
+                            defaultRedirectUrl = p.optString("default_redirect_url").takeIf { it.isNotBlank() && it != "null" },
+                            bkashEnabled = p.optInt("bkash_enabled", 1) == 1,
+                            nagadEnabled = p.optInt("nagad_enabled", 1) == 1,
                             enabled = p.optInt("enabled", 1) == 1
                         )
                     )
@@ -226,7 +290,10 @@ class BNPayApiClient {
         brandName: String?,
         logoUrl: String?,
         webhookUrl: String?,
-        allowedDomains: String
+        allowedDomains: String,
+        defaultRedirectUrl: String?,
+        bkashEnabled: Boolean,
+        nagadEnabled: Boolean
     ): ApiResult<CreatedProjectResult> {
         val payload = JSONObject()
             .put("name", name.trim())
@@ -234,6 +301,9 @@ class BNPayApiClient {
             .put("logo_url", logoUrl?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
             .put("webhook_url", webhookUrl?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
             .put("allowed_redirect_domains", allowedDomains.trim())
+            .put("default_redirect_url", defaultRedirectUrl?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+            .put("bkash_enabled", bkashEnabled)
+            .put("nagad_enabled", nagadEnabled)
         return adminPost(baseUrl, token, "/admin/projects", payload) { json ->
             CreatedProjectResult(
                 id = json.getString("id"),
@@ -246,6 +316,34 @@ class BNPayApiClient {
 
     suspend fun toggleProject(baseUrl: String, token: String, projectId: String, enabled: Boolean): ApiResult<Unit> =
         adminPatch(baseUrl, token, "/admin/projects/$projectId", JSONObject().put("enabled", enabled)) {}
+
+    suspend fun updateProjectMethods(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        bkashEnabled: Boolean,
+        nagadEnabled: Boolean
+    ): ApiResult<Unit> = adminPatch(
+        baseUrl,
+        token,
+        "/admin/projects/$projectId",
+        JSONObject().put("bkash_enabled", bkashEnabled).put("nagad_enabled", nagadEnabled)
+    ) {}
+
+    suspend fun rotateProjectKey(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        projectName: String
+    ): ApiResult<CreatedProjectResult> =
+        adminPost(baseUrl, token, "/admin/projects/$projectId/rotate-key", JSONObject()) { json ->
+            CreatedProjectResult(
+                id = projectId,
+                name = projectName,
+                apiKey = json.getString("api_key"),
+                webhookSecret = ""
+            )
+        }
 
     suspend fun fetchDevices(baseUrl: String, token: String): ApiResult<List<AdminDevice>> =
         adminGet(baseUrl, token, "/admin/devices") { json ->
@@ -307,6 +405,101 @@ class BNPayApiClient {
             .put("sms_window_before_minutes", settings.smsWindowBeforeMinutes)
         return adminPut(baseUrl, token, "/admin/settings", payload) {}
     }
+
+    suspend fun fetchParserRules(baseUrl: String, token: String): ApiResult<List<ParserRule>> =
+        adminGet(baseUrl, token, "/admin/parser-rules") { json ->
+            val arr = json.optJSONArray("rules") ?: JSONArray()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val r = arr.getJSONObject(i)
+                    add(
+                        ParserRule(
+                            id = r.getString("id"),
+                            method = r.optString("method"),
+                            name = r.optString("name"),
+                            senderPattern = r.optString("sender_pattern"),
+                            bodyRegex = r.optString("body_regex"),
+                            amountGroup = r.optInt("amount_group", 1),
+                            trxIdGroup = r.optInt("trx_id_group", 2),
+                            rejectKeywords = r.optString("reject_keywords"),
+                            enabled = r.optInt("enabled", 1) == 1,
+                            notes = r.optString("notes").takeIf { it.isNotBlank() && it != "null" }
+                        )
+                    )
+                }
+            }
+        }
+
+    suspend fun updateParserRule(baseUrl: String, token: String, rule: ParserRule): ApiResult<Unit> {
+        val payload = JSONObject()
+            .put("sender_pattern", rule.senderPattern.trim())
+            .put("body_regex", rule.bodyRegex.trim())
+            .put("amount_group", rule.amountGroup)
+            .put("trx_id_group", rule.trxIdGroup)
+            .put("reject_keywords", rule.rejectKeywords.trim())
+            .put("enabled", rule.enabled)
+        return adminPut(baseUrl, token, "/admin/parser-rules/${rule.id}", payload) {}
+    }
+
+    suspend fun testParserRule(
+        baseUrl: String,
+        token: String,
+        sender: String,
+        smsBody: String
+    ): ApiResult<ParserTestResult> = adminPost(
+        baseUrl,
+        token,
+        "/admin/parser-rules/test",
+        JSONObject().put("sender", sender.trim()).put("body", smsBody)
+    ) { json ->
+        val r = json.getJSONObject("result")
+        ParserTestResult(
+            accepted = r.optBoolean("accepted", false),
+            method = r.optString("method").takeIf { it.isNotBlank() && it != "null" },
+            amountPoisha = if (r.has("amountPoisha") && !r.isNull("amountPoisha")) r.optLong("amountPoisha") else null,
+            trxId = r.optString("trxId").takeIf { it.isNotBlank() && it != "null" },
+            reason = r.optString("reason").takeIf { it.isNotBlank() && it != "null" }
+        )
+    }
+
+    suspend fun fetchWebhookLogs(baseUrl: String, token: String): ApiResult<List<AdminLogItem>> =
+        adminGet(baseUrl, token, "/admin/webhook-logs") { json ->
+            val arr = json.optJSONArray("logs") ?: JSONArray()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val l = arr.getJSONObject(i)
+                    val httpCode = if (l.has("last_http_status") && !l.isNull("last_http_status")) "HTTP ${l.optInt("last_http_status")}" else ""
+                    add(
+                        AdminLogItem(
+                            id = l.optString("id"),
+                            title = l.optString("event", "webhook"),
+                            subtitle = l.optString("target_url", "—"),
+                            status = listOf(l.optString("status"), httpCode).filter { it.isNotBlank() }.joinToString(" · "),
+                            createdAtSec = l.optLong("created_at", 0)
+                        )
+                    )
+                }
+            }
+        }
+
+    suspend fun fetchAuditLogs(baseUrl: String, token: String): ApiResult<List<AdminLogItem>> =
+        adminGet(baseUrl, token, "/admin/audit-logs") { json ->
+            val arr = json.optJSONArray("logs") ?: JSONArray()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val l = arr.getJSONObject(i)
+                    add(
+                        AdminLogItem(
+                            id = l.optString("id"),
+                            title = l.optString("action", "audit"),
+                            subtitle = "${l.optString("actor", "admin")} · ${l.optString("entity_type")}",
+                            status = l.optString("entity_id", "OK"),
+                            createdAtSec = l.optLong("created_at", 0)
+                        )
+                    )
+                }
+            }
+        }
 
     private suspend fun <T> adminGet(
         baseUrl: String,

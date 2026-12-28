@@ -6,6 +6,14 @@ import {
   verifyDeviceHmac,
 } from '../src/crypto';
 import { parseIncomingSms } from '../src/parser';
+import {
+  buildOtpAuthUri,
+  consumeRecoveryCode,
+  generateBase32Secret,
+  generateRecoveryCodes,
+  generateTotpCode,
+  verifyTotpCode,
+} from '../src/totp';
 import type { SmsParserRuleRow } from '../src/types';
 
 const draftRules: SmsParserRuleRow[] = [
@@ -107,5 +115,29 @@ describe('BNPay SMS parser safety', () => {
       expect(nagad.amountPoisha).toBe(120050);
       expect(nagad.trxId).toBe('NG987654');
     }
+  });
+});
+
+describe('BNPay Admin TOTP 2FA', () => {
+  it('generates and verifies 6-digit TOTP codes with +/-1 step drift', async () => {
+    const secret = generateBase32Secret(20);
+    const epoch = 1735000000;
+    const code = await generateTotpCode(secret, epoch);
+    expect(code).toMatch(/^\d{6}$/);
+    expect(await verifyTotpCode(secret, code!, epoch)).toBe(true);
+    expect(await verifyTotpCode(secret, code!, epoch + 29)).toBe(true);
+    expect(await verifyTotpCode(secret, code!, epoch + 90)).toBe(false);
+    expect(buildOtpAuthUri(secret, 'BNPay', 'Admin')).toContain('otpauth://totp/');
+  });
+
+  it('consumes single-use hashed recovery codes once', async () => {
+    const { plain, hashes } = await generateRecoveryCodes(4);
+    expect(plain).toHaveLength(4);
+    const first = await consumeRecoveryCode(plain[1].toLowerCase(), hashes);
+    expect(first.matched).toBe(true);
+    expect(first.remaining).toHaveLength(3);
+    const replay = await consumeRecoveryCode(plain[1], first.remaining);
+    expect(replay.matched).toBe(false);
+    expect(replay.remaining).toHaveLength(3);
   });
 });

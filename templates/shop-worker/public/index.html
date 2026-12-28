@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="bn">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BNPay শপ টেমপ্লেট</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0c1421; color: #e2e8f0; display: flex; min-height: 100vh; align-items: center; justify-content: center; margin: 0; padding: 16px; }
+    .card { width: 100%; max-width: 420px; background: #132035; border: 1px solid #243652; border-radius: 16px; padding: 24px; text-align: center; }
+    .btn { width: 100%; padding: 14px; border: 0; border-radius: 12px; background: #10b981; color: #052e16; font-weight: 700; font-size: 16px; cursor: pointer; }
+    .btn:disabled { opacity: 0.6; cursor: wait; }
+    input { width: 100%; box-sizing: border-box; padding: 12px; border-radius: 10px; border: 1px solid #334b6e; background: #0c1421; color: #fff; font-size: 15px; margin-bottom: 12px; }
+    .status { margin-top: 16px; padding: 12px; border-radius: 10px; background: #0c1421; font-size: 14px; }
+    .paid { color: #34d399; }
+    .bad { color: #fb7185; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>BNPay পেমেন্ট ডেমো</h1>
+    <p>টাকার পরিমাণ লিখে পেমেন্ট শুরু করুন:</p>
+    <form id="buyForm">
+      <input id="amount" type="number" step="0.01" min="1" value="50.00" required />
+      <button id="payBtn" class="btn" type="submit">bKash / Nagad দিয়ে পে করুন</button>
+    </form>
+    <div id="statusBox" class="status" hidden></div>
+  </main>
+
+  <script>
+    const statusBox = document.getElementById('statusBox');
+    const payBtn = document.getElementById('payBtn');
+    const TERMINAL = new Set(['paid', 'expired', 'cancelled']);
+    let pollTimer = null;
+
+    function stopPolling() {
+      if (pollTimer !== null) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    }
+
+    function renderStatus(order) {
+      statusBox.hidden = false;
+      const map = {
+        pending: 'পেমেন্টের অপেক্ষায়...',
+        submitted: 'TrxID জমা হয়েছে, যাচাই হচ্ছে...',
+        paid: 'পেমেন্ট সফল হয়েছে ✓ (TrxID: ' + (order.trx_id || '-') + ')',
+        expired: 'অর্ডারের সময় শেষ হয়ে গেছে।',
+        cancelled: 'অর্ডারটি বাতিল করা হয়েছে।',
+      };
+      statusBox.textContent = map[order.status] || ('অবস্থা: ' + order.status);
+      statusBox.className = 'status ' + (order.status === 'paid' ? 'paid' : (order.status === 'expired' || order.status === 'cancelled') ? 'bad' : '');
+      if (TERMINAL.has(order.status)) stopPolling();
+    }
+
+    async function checkOrder(orderId) {
+      try {
+        const res = await fetch('/order?id=' + encodeURIComponent(orderId));
+        if (!res.ok) return;
+        const data = await res.json();
+        renderStatus(data);
+      } catch (_e) {}
+    }
+
+    document.getElementById('buyForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      payBtn.disabled = true;
+      try {
+        const amount = document.getElementById('amount').value;
+        const res = await fetch('/buy', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ amount, external_ref: 'SHOP-' + Date.now() }),
+        });
+        const data = await res.json();
+        if (res.ok && data.pay_url) {
+          window.location.href = data.pay_url;
+        } else {
+          statusBox.hidden = false;
+          statusBox.className = 'status bad';
+          statusBox.textContent = 'ত্রুটি: ' + (data.error || 'অর্ডার তৈরি হয়নি');
+        }
+      } catch (_err) {
+        statusBox.hidden = false;
+        statusBox.className = 'status bad';
+        statusBox.textContent = 'ইন্টারনেট সমস্যা।';
+      } finally {
+        payBtn.disabled = false;
+      }
+    });
+
+    const params = new URLSearchParams(window.location.search);
+    const existingOrder = params.get('order');
+    if (existingOrder) {
+      void checkOrder(existingOrder);
+      pollTimer = setInterval(() => void checkOrder(existingOrder), 4000);
+    }
+  </script>
+</body>
+</html>
