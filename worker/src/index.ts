@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { secureHeaders } from 'hono/secure-headers';
 import { expireStaleOrders } from './matching';
 import { adminRoutes } from './routes/admin';
@@ -12,23 +12,26 @@ const app = new Hono<{ Bindings: Env }>();
 
 app.use('*', secureHeaders());
 
+// Serve React SPA static assets (copy response so headers stay editable)
+async function serveWeb(c: Context<{ Bindings: Env }>) {
+  if (!c.env.ASSETS) return c.json({ error: 'not_found' }, 404);
+  let res = await c.env.ASSETS.fetch(c.req.raw);
+  if (res.status === 404) {
+    res = await c.env.ASSETS.fetch(new Request(new URL('/', c.req.url).toString()));
+  }
+  return new Response(res.body, res);
+}
+
 app.get('/health', (c) => c.json({ ok: true, app: c.env.APP_NAME ?? 'BNPay' }));
+app.get('/admin', serveWeb); // must stay above the admin API routes
 
 app.route('/api/v1', v1Routes);
 app.route('/pay', payRoutes);
 app.route('/device', deviceRoutes);
 app.route('/admin', adminRoutes);
 
-// Fallback to React SPA static assets for /pay/:id, /admin, /
-app.get('*', async (c) => {
-  if (c.env.ASSETS) {
-    const res = await c.env.ASSETS.fetch(c.req.raw);
-    if (res.status !== 404) return res;
-    const indexUrl = new URL('/index.html', c.req.url);
-    return c.env.ASSETS.fetch(new Request(indexUrl.toString()));
-  }
-  return c.json({ error: 'not_found' }, 404);
-});
+// Fallback for /pay/:id and /
+app.get('*', serveWeb);
 
 export default {
   fetch: app.fetch,
