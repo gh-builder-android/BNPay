@@ -96,6 +96,13 @@ data class CreatedProjectResult(
     val webhookSecret: String
 )
 
+data class ProjectUpdateResult(
+    val id: String,
+    val keyRotated: Boolean,
+    val apiKey: String? = null,
+    val apiKeyPrefix: String? = null
+)
+
 data class AdminDevice(
     val id: String,
     val name: String,

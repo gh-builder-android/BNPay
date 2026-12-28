@@ -23,6 +23,8 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.Storefront
@@ -46,10 +48,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.example.data.remote.AdminProject
 import com.example.data.remote.AdminSettings
 import com.example.data.remote.formatPoishaToBdt
 import com.example.sms.QrCodeUtils
@@ -242,6 +247,7 @@ internal fun LazyListScope.adminProjectsItems(
     onToggle: (String, Boolean) -> Unit,
     onUpdateMethods: (projectId: String, bkashEnabled: Boolean, nagadEnabled: Boolean) -> Unit,
     onRotateKey: (projectId: String, projectName: String) -> Unit,
+    onManageProject: (AdminProject) -> Unit,
     onClearCreated: () -> Unit,
     onMessage: (String) -> Unit
 ) {
@@ -299,7 +305,12 @@ internal fun LazyListScope.adminProjectsItems(
                 border = BorderStroke(1.dp, EmeraldPrimary.copy(alpha = 0.5f))
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("একবারের API Key (এখনই কপি করুন!)", style = MaterialTheme.typography.titleMedium, color = EmeraldPrimary)
+                    val bannerTitle = if (created.webhookSecret.isNotBlank()) {
+                        "API Key ও Webhook Secret (অ্যাপে অফলাইনে সেভ হয়েছে ✓)"
+                    } else {
+                        "\"${created.name}\" এর নতুন API Key (অফলাইনে আপডেট হয়েছে ✓)"
+                    }
+                    Text(bannerTitle, style = MaterialTheme.typography.titleMedium, color = EmeraldPrimary)
                     CopyableMonoBox("API Key", created.apiKey, onMessage)
                     if (created.webhookSecret.isNotBlank()) {
                         CopyableMonoBox("Webhook Secret", created.webhookSecret, onMessage)
@@ -350,7 +361,16 @@ internal fun LazyListScope.adminProjectsItems(
                             }
                         }
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(project.name, style = MaterialTheme.typography.titleMedium)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(project.name, style = MaterialTheme.typography.titleMedium)
+                                StatusPill(
+                                    label = if (project.enabled) "চালু" else "বন্ধ",
+                                    color = if (project.enabled) EmeraldPrimary else TextMuted
+                                )
+                            }
                             Text(
                                 "ব্র্যান্ড: ${project.brandName ?: "মূল সেটিংস"} · ${project.apiKeyPrefix}…",
                                 style = MaterialTheme.typography.labelMedium,
@@ -370,26 +390,78 @@ internal fun LazyListScope.adminProjectsItems(
                             onCheckedChange = { onToggle(project.id, it) }
                         )
                     }
+                    val saved = state.savedProjectSecrets[project.id]
+                    if (!saved?.apiKey.isNullOrBlank() || !saved?.webhookSecret.isNullOrBlank()) {
+                        val clipboard = LocalClipboardManager.current
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (!saved?.apiKey.isNullOrBlank()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(saved.apiKey!!))
+                                        onMessage("${project.name} এর API Key কপি হয়েছে")
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("API Key কপি", maxLines = 1)
+                                }
+                            }
+                            if (!saved?.webhookSecret.isNullOrBlank()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(saved.webhookSecret!!))
+                                        onMessage("${project.name} এর Webhook Secret কপি হয়েছে")
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Webhook কপি", maxLines = 1)
+                                }
+                            }
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            FilterChip(
-                                selected = project.bkashEnabled,
-                                onClick = { onUpdateMethods(project.id, !project.bkashEnabled, project.nagadEnabled) },
-                                label = { Text("bKash") }
-                            )
-                            FilterChip(
-                                selected = project.nagadEnabled,
-                                onClick = { onUpdateMethods(project.id, project.bkashEnabled, !project.nagadEnabled) },
-                                label = { Text("Nagad") }
-                            )
+                        FilterChip(
+                            selected = project.bkashEnabled,
+                            onClick = { onUpdateMethods(project.id, !project.bkashEnabled, project.nagadEnabled) },
+                            label = { Text("bKash ${if (project.bkashEnabled) "চালু" else "বন্ধ"}") }
+                        )
+                        FilterChip(
+                            selected = project.nagadEnabled,
+                            onClick = { onUpdateMethods(project.id, project.bkashEnabled, !project.nagadEnabled) },
+                            label = { Text("Nagad ${if (project.nagadEnabled) "চালু" else "বন্ধ"}") }
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { onManageProject(project) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("manage_project_${project.id}")
+                        ) {
+                            Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("ম্যানেজ")
                         }
-                        OutlinedButton(onClick = { onRotateKey(project.id, project.name) }) {
-                            Icon(Icons.Filled.Key, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
+                        OutlinedButton(
+                            onClick = { onRotateKey(project.id, project.name) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Filled.Key, contentDescription = "API Key বদল", modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
                             Text("Key বদল")
                         }
                     }

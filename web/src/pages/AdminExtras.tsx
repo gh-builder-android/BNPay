@@ -39,11 +39,12 @@ export interface LogItem {
   id: string;
   event?: string;
   action?: string;
-  target_url?: string;
-  status?: string;
-  last_http_status?: number | null;
+  url?: string;
+  status_code?: number | null;
+  delivered?: number;
   actor?: string;
-  entity_type?: string;
+  target_type?: string;
+  target_id?: string;
   created_at: number;
 }
 
@@ -328,10 +329,14 @@ export function LogsTab({ webhookLogs, auditLogs }: { webhookLogs: LogItem[]; au
             <div key={l.id} className="rounded-xl border border-line bg-card p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
               <div>
                 <div className="font-mono text-slate-200">{l.event ?? l.action}</div>
-                <div className="text-slate-400 truncate max-w-md">{l.target_url ?? `${l.actor ?? 'admin'} · ${l.entity_type ?? ''}`}</div>
+                <div className="text-slate-400 truncate max-w-md">{l.url ?? `${l.actor ?? 'admin'} · ${l.target_type ?? ''}`}</div>
               </div>
               <div className="text-right font-mono text-slate-300">
-                <div>{l.status ?? (l.last_http_status ? `HTTP ${l.last_http_status}` : 'OK')}</div>
+                <div>
+                  {l.delivered !== undefined
+                    ? `${l.delivered === 1 ? 'পাঠানো হয়েছে' : 'অপেক্ষমাণ'}${l.status_code ? ` · HTTP ${l.status_code}` : ''}`
+                    : (l.target_id ?? 'OK')}
+                </div>
                 <div className="text-[10px] text-slate-500">{new Date(l.created_at * 1000).toLocaleString()}</div>
               </div>
             </div>

@@ -345,6 +345,56 @@ class BNPayApiClient {
             )
         }
 
+    suspend fun updateProject(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        name: String,
+        brandName: String?,
+        logoUrl: String?,
+        webhookUrl: String?,
+        allowedDomains: String,
+        defaultRedirectUrl: String?,
+        bkashEnabled: Boolean,
+        nagadEnabled: Boolean,
+        enabled: Boolean
+    ): ApiResult<ProjectUpdateResult> {
+        val payload = JSONObject()
+            .put("name", name.trim())
+            .put("brand_name", brandName?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+            .put("logo_url", logoUrl?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+            .put("webhook_url", webhookUrl?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+            .put("allowed_redirect_domains", allowedDomains.trim())
+            .put("default_redirect_url", defaultRedirectUrl?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+            .put("bkash_enabled", bkashEnabled)
+            .put("nagad_enabled", nagadEnabled)
+            .put("enabled", enabled)
+        return adminPatch(baseUrl, token, "/admin/projects/$projectId", payload) { json ->
+            ProjectUpdateResult(
+                id = json.optString("id", projectId),
+                keyRotated = json.optBoolean("key_rotated", false),
+                apiKey = json.optString("api_key").takeIf { it.isNotBlank() && it != "null" },
+                apiKeyPrefix = json.optString("api_key_prefix").takeIf { it.isNotBlank() && it != "null" }
+            )
+        }
+    }
+
+    suspend fun deleteProject(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        confirmName: String
+    ): ApiResult<Unit> = withContext(Dispatchers.IO) {
+        val base = safeBase(baseUrl) ?: return@withContext ApiResult.Failure("শুধু HTTPS URL দিন")
+        val payload = JSONObject().put("confirm_name", confirmName.trim()).toString()
+        val req = Request.Builder()
+            .url("$base/admin/projects/$projectId")
+            .addHeader("Authorization", "Bearer $token")
+            .delete(payload.toRequestBody(jsonMedia))
+            .build()
+        executeJson(req) {}
+    }
+
     suspend fun fetchDevices(baseUrl: String, token: String): ApiResult<List<AdminDevice>> =
         adminGet(baseUrl, token, "/admin/devices") { json ->
             val arr = json.optJSONArray("devices") ?: JSONArray()
@@ -468,13 +518,14 @@ class BNPayApiClient {
             buildList {
                 for (i in 0 until arr.length()) {
                     val l = arr.getJSONObject(i)
-                    val httpCode = if (l.has("last_http_status") && !l.isNull("last_http_status")) "HTTP ${l.optInt("last_http_status")}" else ""
+                    val httpCode = if (l.has("status_code") && !l.isNull("status_code")) "HTTP ${l.optInt("status_code")}" else ""
+                    val deliveredLabel = if (l.optInt("delivered", 0) == 1) "পাঠানো হয়েছে" else "অপেক্ষমাণ"
                     add(
                         AdminLogItem(
                             id = l.optString("id"),
                             title = l.optString("event", "webhook"),
-                            subtitle = l.optString("target_url", "—"),
-                            status = listOf(l.optString("status"), httpCode).filter { it.isNotBlank() }.joinToString(" · "),
+                            subtitle = l.optString("url", "—"),
+                            status = listOf(deliveredLabel, httpCode).filter { it.isNotBlank() }.joinToString(" · "),
                             createdAtSec = l.optLong("created_at", 0)
                         )
                     )
@@ -492,8 +543,8 @@ class BNPayApiClient {
                         AdminLogItem(
                             id = l.optString("id"),
                             title = l.optString("action", "audit"),
-                            subtitle = "${l.optString("actor", "admin")} · ${l.optString("entity_type")}",
-                            status = l.optString("entity_id", "OK"),
+                            subtitle = "${l.optString("actor", "admin")} · ${l.optString("target_type")}",
+                            status = l.optString("target_id", "OK"),
                             createdAtSec = l.optLong("created_at", 0)
                         )
                     )

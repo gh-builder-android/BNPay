@@ -158,13 +158,13 @@ adminRoutes.post('/login/verify-2fa', async (c) => {
   if (otpCode) {
     verified = await verifyTotpCode(security.totp_secret, otpCode);
   } else if (recoveryCode) {
-    const hashes = parseRecoveryHashes(security.recovery_codes_json);
+    const hashes = parseRecoveryHashes(security.recovery_hashes_json);
     const consumed = await consumeRecoveryCode(recoveryCode, hashes);
     if (consumed.matched) {
       verified = true;
       usedRecovery = true;
       await c.env.DB
-        .prepare('UPDATE admin_security SET recovery_codes_json = ?, updated_at = ? WHERE id = 1')
+        .prepare('UPDATE admin_security SET recovery_hashes_json = ?, updated_at = ? WHERE id = 1')
         .bind(JSON.stringify(consumed.remaining), nowSec())
         .run();
     }
@@ -186,8 +186,8 @@ adminRoutes.post('/login/verify-2fa', async (c) => {
   });
 
   const remainingCodes = usedRecovery
-    ? parseRecoveryHashes((await getAdminSecurity(c.env.DB))?.recovery_codes_json).length
-    : parseRecoveryHashes(security.recovery_codes_json).length;
+    ? parseRecoveryHashes((await getAdminSecurity(c.env.DB))?.recovery_hashes_json).length
+    : parseRecoveryHashes(security.recovery_hashes_json).length;
 
   return c.json({
     ok: true,
@@ -240,8 +240,8 @@ adminRoutes.get('/2fa/status', async (c) => {
   const enabled = security?.totp_enabled === 1 && Boolean(security.totp_secret);
   return c.json({
     totp_enabled: enabled,
-    has_pending_setup: Boolean(security?.totp_pending_secret),
-    recovery_codes_remaining: enabled ? parseRecoveryHashes(security?.recovery_codes_json).length : 0,
+    has_pending_setup: Boolean(security?.pending_totp_secret),
+    recovery_codes_remaining: enabled ? parseRecoveryHashes(security?.recovery_hashes_json).length : 0,
     updated_at: security?.updated_at ?? null,
   });
 });
@@ -251,9 +251,9 @@ adminRoutes.post('/2fa/setup', async (c) => {
   const now = nowSec();
   await c.env.DB
     .prepare(
-      `INSERT INTO admin_security (id, totp_enabled, totp_secret, totp_pending_secret, recovery_codes_json, updated_at)
+      `INSERT INTO admin_security (id, totp_enabled, totp_secret, pending_totp_secret, recovery_hashes_json, updated_at)
        VALUES (1, 0, NULL, ?, '[]', ?)
-       ON CONFLICT(id) DO UPDATE SET totp_pending_secret = excluded.totp_pending_secret, updated_at = excluded.updated_at`
+       ON CONFLICT(id) DO UPDATE SET pending_totp_secret = excluded.pending_totp_secret, updated_at = excluded.updated_at`
     )
     .bind(secret, now)
     .run();
@@ -272,7 +272,7 @@ adminRoutes.post('/2fa/enable', async (c) => {
   }
   const code = typeof body.code === 'string' ? body.code.trim() : '';
   const security = await getAdminSecurity(c.env.DB);
-  const pendingSecret = security?.totp_pending_secret;
+  const pendingSecret = security?.pending_totp_secret;
   if (!pendingSecret) {
     return c.json({ error: 'no_pending_2fa_setup' }, 400);
   }
@@ -287,7 +287,7 @@ adminRoutes.post('/2fa/enable', async (c) => {
   await c.env.DB
     .prepare(
       `UPDATE admin_security
-       SET totp_enabled = 1, totp_secret = ?, totp_pending_secret = NULL, recovery_codes_json = ?, updated_at = ?
+       SET totp_enabled = 1, totp_secret = ?, pending_totp_secret = NULL, recovery_hashes_json = ?, updated_at = ?
        WHERE id = 1`
     )
     .bind(pendingSecret, JSON.stringify(recovery.hashes), now)
@@ -332,7 +332,7 @@ adminRoutes.post('/2fa/disable', async (c) => {
   if (otpCode) {
     verified = await verifyTotpCode(security.totp_secret, otpCode);
   } else if (recoveryCode) {
-    const consumed = await consumeRecoveryCode(recoveryCode, parseRecoveryHashes(security.recovery_codes_json));
+    const consumed = await consumeRecoveryCode(recoveryCode, parseRecoveryHashes(security.recovery_hashes_json));
     verified = consumed.matched;
   }
   if (!verified) {
@@ -342,7 +342,7 @@ adminRoutes.post('/2fa/disable', async (c) => {
   await c.env.DB
     .prepare(
       `UPDATE admin_security
-       SET totp_enabled = 0, totp_secret = NULL, totp_pending_secret = NULL, recovery_codes_json = '[]', updated_at = ?
+       SET totp_enabled = 0, totp_secret = NULL, pending_totp_secret = NULL, recovery_hashes_json = '[]', updated_at = ?
        WHERE id = 1`
     )
     .bind(nowSec())
@@ -543,9 +543,6 @@ adminRoutes.post('/projects', async (c) => {
 
   const bkashEnabled = typeof body.bkash_enabled === 'boolean' ? (body.bkash_enabled ? 1 : 0) : 1;
   const nagadEnabled = typeof body.nagad_enabled === 'boolean' ? (body.nagad_enabled ? 1 : 0) : 1;
-  if (bkashEnabled === 0 && nagadEnabled === 0) {
-    return c.json({ error: 'at_least_one_method_required' }, 400);
-  }
 
   const { fullKey, prefix } = generateApiKey();
   const apiKeyHash = await sha256Hex(fullKey);
@@ -673,22 +670,41 @@ adminRoutes.patch('/projects/:id', async (c) => {
     typeof body.bkash_enabled === 'boolean' ? (body.bkash_enabled ? 1 : 0) : (existing.bkash_enabled ?? 1);
   const nagadEnabled =
     typeof body.nagad_enabled === 'boolean' ? (body.nagad_enabled ? 1 : 0) : (existing.nagad_enabled ?? 1);
-  if (bkashEnabled === 0 && nagadEnabled === 0) {
-    return c.json({ error: 'at_least_one_method_required' }, 400);
-  }
   const enabled = typeof body.enabled === 'boolean' ? (body.enabled ? 1 : 0) : existing.enabled;
+
+  // Regenerate API key ONLY when project identity/config fields change (NOT for method/enabled toggles)
+  const identityChanged =
+    name !== existing.name ||
+    (brandName ?? null) !== (existing.brand_name ?? null) ||
+    (logoUrl ?? null) !== (existing.logo_url ?? null) ||
+    (webhookUrl ?? null) !== (existing.webhook_url ?? null) ||
+    allowedDomains !== existing.allowed_redirect_domains ||
+    (defaultRedirectUrl ?? null) !== (existing.default_redirect_url ?? null);
+
+  let newApiKey: string | null = null;
+  let newPrefix = existing.api_key_prefix;
+  let newHash = existing.api_key_hash;
+  if (identityChanged) {
+    const generated = generateApiKey();
+    newApiKey = generated.fullKey;
+    newPrefix = generated.prefix;
+    newHash = await sha256Hex(generated.fullKey);
+  }
 
   await c.env.DB
     .prepare(
       `UPDATE projects
-       SET name = ?, brand_name = ?, logo_url = ?, webhook_url = ?, allowed_redirect_domains = ?,
-           default_redirect_url = ?, bkash_enabled = ?, nagad_enabled = ?, enabled = ?, updated_at = ?
+       SET name = ?, brand_name = ?, logo_url = ?, api_key_prefix = ?, api_key_hash = ?,
+           webhook_url = ?, allowed_redirect_domains = ?, default_redirect_url = ?,
+           bkash_enabled = ?, nagad_enabled = ?, enabled = ?, updated_at = ?
        WHERE id = ?`
     )
     .bind(
       name,
       brandName,
       logoUrl,
+      newPrefix,
+      newHash,
       webhookUrl,
       allowedDomains,
       defaultRedirectUrl,
@@ -706,8 +722,44 @@ adminRoutes.patch('/projects/:id', async (c) => {
     bkash_enabled: bkashEnabled,
     nagad_enabled: nagadEnabled,
     enabled,
+    key_rotated: identityChanged,
   });
-  return c.json({ ok: true, id });
+  return c.json({
+    ok: true,
+    id,
+    key_rotated: identityChanged,
+    api_key: newApiKey,
+    api_key_prefix: newPrefix,
+  });
+});
+
+adminRoutes.delete('/projects/:id', async (c) => {
+  const id = c.req.param('id');
+  const existing = await c.env.DB.prepare('SELECT id, name FROM projects WHERE id = ?').bind(id).first<Pick<ProjectRow, 'id' | 'name'>>();
+  if (!existing) return c.json({ error: 'project_not_found' }, 404);
+
+  const body = (await c.req.json().catch(() => ({}))) as { confirm_name?: unknown };
+  const confirmName = typeof body.confirm_name === 'string' ? body.confirm_name.trim() : '';
+  if (confirmName !== existing.name) {
+    return c.json({ error: 'confirm_name_mismatch' }, 400);
+  }
+
+  // Detach real incoming SMS payment rows first so financial proof is preserved, then remove dependent logs, orders, and project
+  await c.env.DB.batch([
+    c.env.DB
+      .prepare(
+        "UPDATE payments SET order_id = NULL, status = 'unmatched' WHERE order_id IN (SELECT id FROM orders WHERE project_id = ?)"
+      )
+      .bind(id),
+    c.env.DB
+      .prepare('DELETE FROM webhook_logs WHERE project_id = ? OR order_id IN (SELECT id FROM orders WHERE project_id = ?)')
+      .bind(id, id),
+    c.env.DB.prepare('DELETE FROM orders WHERE project_id = ?').bind(id),
+    c.env.DB.prepare('DELETE FROM projects WHERE id = ?').bind(id),
+  ]);
+
+  await writeAuditLog(c.env.DB, 'admin', 'project.delete', 'project', id, { name: existing.name });
+  return c.json({ ok: true, id, deleted: true });
 });
 
 adminRoutes.get('/devices', async (c) => {

@@ -21,6 +21,7 @@ import com.example.data.remote.ParserRule
 import com.example.data.remote.ParserTestResult
 import com.example.data.remote.TwoFaSetupResult
 import com.example.data.remote.TwoFaStatus
+import com.example.security.StoredProjectSecrets
 import com.example.security.UrlValidator
 import com.example.sms.BNPayForegroundService
 import com.example.sms.HeartbeatWorker
@@ -57,7 +58,8 @@ data class AdminUiState(
     val webhookLogs: List<AdminLogItem> = emptyList(),
     val auditLogs: List<AdminLogItem> = emptyList(),
     val createdProject: CreatedProjectResult? = null,
-    val createdDevice: CreatedDeviceResult? = null
+    val createdDevice: CreatedDeviceResult? = null,
+    val savedProjectSecrets: Map<String, StoredProjectSecrets> = emptyMap()
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -104,7 +106,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val snackbar: StateFlow<String?> = _snackbar.asStateFlow()
 
     private val _adminState = MutableStateFlow(
-        AdminUiState(isAuthenticated = !vault.getAdminToken().isNullOrBlank())
+        AdminUiState(
+            isAuthenticated = !vault.getAdminToken().isNullOrBlank(),
+            savedProjectSecrets = vault.getAllProjectCredentials()
+        )
     )
     val adminState: StateFlow<AdminUiState> = _adminState.asStateFlow()
 
@@ -371,7 +376,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun adminLogout() {
         vault.saveAdminToken(null)
-        _adminState.value = AdminUiState(isAuthenticated = false)
+        _adminState.value = AdminUiState(
+            isAuthenticated = false,
+            savedProjectSecrets = vault.getAllProjectCredentials()
+        )
     }
 
     private fun handleAuthFailure(res: ApiResult.Failure) {
@@ -417,7 +425,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     parserRules = (rules as? ApiResult.Success)?.data ?: state.parserRules,
                     webhookLogs = (webhookLogs as? ApiResult.Success)?.data ?: state.webhookLogs,
                     auditLogs = (auditLogs as? ApiResult.Success)?.data ?: state.auditLogs,
-                    twoFaStatus = (twoFa as? ApiResult.Success)?.data ?: state.twoFaStatus
+                    twoFaStatus = (twoFa as? ApiResult.Success)?.data ?: state.twoFaStatus,
+                    savedProjectSecrets = vault.getAllProjectCredentials()
                 )
             }
         }
@@ -474,10 +483,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         nagadEnabled: Boolean
     ) {
         viewModelScope.launch {
-            if (!bkashEnabled && !nagadEnabled) {
-                showMessage("অন্তত একটি পেমেন্ট মাধ্যম (বিকাশ বা নগদ) চালু রাখুন")
-                return@launch
-            }
             val base = prefs.getConfig().serverUrl
             val token = vault.getAdminToken() ?: return@launch
             when (
@@ -487,8 +492,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             ) {
                 is ApiResult.Success -> {
-                    _adminState.update { it.copy(createdProject = res.data) }
-                    showMessage("প্রজেক্ট তৈরি হয়েছে — API Key কপি করে নিন")
+                    vault.saveProjectCredentials(res.data.id, res.data.apiKey, res.data.webhookSecret)
+                    _adminState.update {
+                        it.copy(
+                            createdProject = res.data,
+                            savedProjectSecrets = vault.getAllProjectCredentials()
+                        )
+                    }
+                    showMessage("প্রজেক্ট তৈরি হয়েছে — API Key ও Webhook Secret অ্যাপে অফলাইনে সেভ করা হয়েছে ✓")
                     refreshAdminAll()
                 }
                 is ApiResult.Failure -> handleAuthFailure(res)
@@ -509,14 +520,78 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateProjectMethods(projectId: String, bkashEnabled: Boolean, nagadEnabled: Boolean) {
         viewModelScope.launch {
-            if (!bkashEnabled && !nagadEnabled) {
-                showMessage("অন্তত একটি পেমেন্ট মাধ্যম চালু থাকতে হবে")
-                return@launch
-            }
             val base = prefs.getConfig().serverUrl
             val token = vault.getAdminToken() ?: return@launch
             when (val res = api.updateProjectMethods(base, token, projectId, bkashEnabled, nagadEnabled)) {
                 is ApiResult.Success -> refreshAdminAll()
+                is ApiResult.Failure -> handleAuthFailure(res)
+            }
+        }
+    }
+
+    fun updateProject(
+        projectId: String,
+        name: String,
+        brandName: String,
+        logoUrl: String,
+        webhookUrl: String,
+        allowedDomains: String,
+        defaultRedirectUrl: String,
+        bkashEnabled: Boolean,
+        nagadEnabled: Boolean,
+        enabled: Boolean
+    ) {
+        viewModelScope.launch {
+            val base = prefs.getConfig().serverUrl
+            val token = vault.getAdminToken() ?: return@launch
+            when (
+                val res = api.updateProject(
+                    base, token, projectId, name, brandName, logoUrl, webhookUrl,
+                    allowedDomains, defaultRedirectUrl, bkashEnabled, nagadEnabled, enabled
+                )
+            ) {
+                is ApiResult.Success -> {
+                    val data = res.data
+                    if (data.keyRotated && !data.apiKey.isNullOrBlank()) {
+                        vault.saveProjectCredentials(projectId, data.apiKey, webhookSecret = null)
+                        _adminState.update {
+                            it.copy(
+                                createdProject = CreatedProjectResult(
+                                    id = projectId,
+                                    name = name,
+                                    apiKey = data.apiKey,
+                                    webhookSecret = ""
+                                ),
+                                savedProjectSecrets = vault.getAllProjectCredentials()
+                            )
+                        }
+                        showMessage("প্রজেক্ট আপডেট হয়েছে — নতুন API Key তৈরি ও অফলাইনে সেভ হয়েছে ✓")
+                    } else {
+                        showMessage("প্রজেক্ট আপডেট হয়েছে (আগের API Key বহাল আছে) ✓")
+                    }
+                    refreshAdminAll()
+                }
+                is ApiResult.Failure -> handleAuthFailure(res)
+            }
+        }
+    }
+
+    fun deleteProject(projectId: String, confirmName: String) {
+        viewModelScope.launch {
+            val base = prefs.getConfig().serverUrl
+            val token = vault.getAdminToken() ?: return@launch
+            when (val res = api.deleteProject(base, token, projectId, confirmName)) {
+                is ApiResult.Success -> {
+                    vault.clearProjectCredentials(projectId)
+                    _adminState.update {
+                        it.copy(
+                            createdProject = if (it.createdProject?.id == projectId) null else it.createdProject,
+                            savedProjectSecrets = vault.getAllProjectCredentials()
+                        )
+                    }
+                    showMessage("প্রজেক্ট ও এর সংরক্ষিত কী স্থায়ীভাবে ডিলিট করা হয়েছে")
+                    refreshAdminAll()
+                }
                 is ApiResult.Failure -> handleAuthFailure(res)
             }
         }
@@ -528,13 +603,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val token = vault.getAdminToken() ?: return@launch
             when (val res = api.rotateProjectKey(base, token, projectId, projectName)) {
                 is ApiResult.Success -> {
-                    _adminState.update { it.copy(createdProject = res.data) }
-                    showMessage("নতুন API Key তৈরি হয়েছে — এখনই কপি করুন")
+                    vault.saveProjectCredentials(projectId, res.data.apiKey, webhookSecret = null)
+                    _adminState.update {
+                        it.copy(
+                            createdProject = res.data,
+                            savedProjectSecrets = vault.getAllProjectCredentials()
+                        )
+                    }
+                    showMessage("নতুন API Key তৈরি ও অফলাইনে সেভ হয়েছে ✓")
                     refreshAdminAll()
                 }
                 is ApiResult.Failure -> handleAuthFailure(res)
             }
         }
+    }
+
+    fun saveProjectSecretsOffline(projectId: String, apiKey: String?, webhookSecret: String?) {
+        vault.saveProjectCredentials(projectId, apiKey, webhookSecret)
+        _adminState.update { it.copy(savedProjectSecrets = vault.getAllProjectCredentials()) }
+        showMessage("API Key / Webhook Secret অ্যাপে অফলাইনে সেভ হয়েছে ✓")
     }
 
     fun createDevice(name: String) {

@@ -42,6 +42,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.data.remote.AdminProject
 import com.example.data.remote.AdminSettings
 import com.example.data.remote.CreatedDeviceResult
 import com.example.data.remote.ParserRule
@@ -79,7 +80,21 @@ fun AdminScreen(
     ) -> Unit,
     onToggleProject: (String, Boolean) -> Unit,
     onUpdateProjectMethods: (String, Boolean, Boolean) -> Unit,
+    onUpdateProject: (
+        projectId: String,
+        name: String,
+        brandName: String,
+        logoUrl: String,
+        webhookUrl: String,
+        allowedDomains: String,
+        defaultRedirectUrl: String,
+        bkashEnabled: Boolean,
+        nagadEnabled: Boolean,
+        enabled: Boolean
+    ) -> Unit,
+    onDeleteProject: (projectId: String, confirmName: String) -> Unit,
     onRotateProjectKey: (String, String) -> Unit,
+    onSaveProjectSecretsOffline: (projectId: String, apiKey: String?, webhookSecret: String?) -> Unit,
     onClearCreatedProject: () -> Unit,
     onCreateDevice: (String) -> Unit,
     onPairOnThisPhone: (CreatedDeviceResult) -> Unit,
@@ -91,6 +106,7 @@ fun AdminScreen(
     onMessage: (String) -> Unit
 ) {
     var show2faDialog by remember { mutableStateOf(false) }
+    var managingProject by remember { mutableStateOf<AdminProject?>(null) }
 
     if (state.isAuthenticated && state.activeSubTab != 0) {
         BackHandler { onSelectSubTab(0) }
@@ -129,6 +145,19 @@ fun AdminScreen(
                 show2faDialog = false
                 onClear2faSetup()
             }
+        )
+    }
+
+    managingProject?.let { project ->
+        AdminProjectManagerDialog(
+            project = project,
+            savedSecrets = state.savedProjectSecrets[project.id],
+            onSaveSecretsOffline = onSaveProjectSecretsOffline,
+            onSave = onUpdateProject,
+            onRotateKey = onRotateProjectKey,
+            onDeletePermanent = onDeleteProject,
+            onMessage = onMessage,
+            onDismiss = { managingProject = null }
         )
     }
 
@@ -250,6 +279,7 @@ fun AdminScreen(
                     onToggle = onToggleProject,
                     onUpdateMethods = onUpdateProjectMethods,
                     onRotateKey = onRotateProjectKey,
+                    onManageProject = { managingProject = it },
                     onClearCreated = onClearCreatedProject,
                     onMessage = onMessage
                 )

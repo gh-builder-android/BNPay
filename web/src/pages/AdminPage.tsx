@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import AdminSecurityModal from './AdminSecurityModal';
+import AdminProjectManagerModal from './AdminProjectManager';
 import {
   LogsTab,
   ParserRulesTab,
@@ -81,6 +82,8 @@ export default function AdminPage() {
 
   const [createdKey, setCreatedKey] = useState<string | null>(null);
   const [createdWebhookSecret, setCreatedWebhookSecret] = useState<string | null>(null);
+  const [createdKeyNotice, setCreatedKeyNotice] = useState('');
+  const [managingProject, setManagingProject] = useState<ProjectItem | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
 
   const [prjName, setPrjName] = useState('');
@@ -209,6 +212,7 @@ export default function AdminPage() {
       const json = (await res.json()) as { api_key: string; webhook_secret: string };
       setCreatedKey(json.api_key);
       setCreatedWebhookSecret(json.webhook_secret);
+      setCreatedKeyNotice('নতুন প্রজেক্টের API Key (কপি করে সংরক্ষণ করুন):');
       setPrjName('');
       setPrjBrand('');
       setPrjLogo('');
@@ -216,14 +220,13 @@ export default function AdminPage() {
       setPrjDomains('');
       await loadAll();
     } else {
-      setError('প্রজেক্ট তৈরি করা যায়নি। অন্তত একটি পেমেন্ট মাধ্যম ও HTTPS URL দিন।');
+      setError('প্রজেক্ট তৈরি করা যায়নি। সঠিক নাম ও HTTPS URL দিন।');
     }
   }
 
   async function toggleProjectMethod(p: ProjectItem, field: 'bkash_enabled' | 'nagad_enabled') {
     const nextBkash = field === 'bkash_enabled' ? p.bkash_enabled !== 1 : p.bkash_enabled === 1;
     const nextNagad = field === 'nagad_enabled' ? p.nagad_enabled !== 1 : p.nagad_enabled === 1;
-    if (!nextBkash && !nextNagad) return;
     await fetch(`/admin/projects/${p.id}`, {
       method: 'PATCH',
       credentials: 'include',
@@ -243,6 +246,7 @@ export default function AdminPage() {
       const json = (await res.json()) as { api_key: string };
       setCreatedKey(json.api_key);
       setCreatedWebhookSecret(null);
+      setCreatedKeyNotice('নতুন API Key (পুরোনোটি বন্ধ হয়েছে — এখনই কপি করুন):');
       await loadAll();
     }
   }
@@ -484,7 +488,7 @@ export default function AdminPage() {
 
           {createdKey && (
             <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs font-mono space-y-1 break-all">
-              <div>একবারের API Key (কপি করে সংরক্ষণ করুন): {createdKey}</div>
+              <div>{createdKeyNotice || 'একবারের API Key (কপি করে সংরক্ষণ করুন):'} {createdKey}</div>
               {createdWebhookSecret && <div>Webhook Secret: {createdWebhookSecret}</div>}
             </div>
           )}
@@ -493,8 +497,11 @@ export default function AdminPage() {
             {projects.map((p) => (
               <div key={p.id} className="rounded-xl border border-line bg-card p-4 flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <div className="font-semibold">
-                    {p.name} {p.brand_name ? `(${p.brand_name})` : ''}
+                  <div className="font-semibold flex items-center gap-2">
+                    <span>{p.name} {p.brand_name ? `(${p.brand_name})` : ''}</span>
+                    <span className={`text-[10px] px-2 py-0.5 rounded-full ${p.enabled === 1 ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-700 text-slate-300'}`}>
+                      {p.enabled === 1 ? 'চালু' : 'বন্ধ'}
+                    </span>
                   </div>
                   <div className="text-xs font-mono text-slate-400">{p.api_key_prefix}…</div>
                   {p.default_redirect_url && (
@@ -518,10 +525,17 @@ export default function AdminPage() {
                   </button>
                   <button
                     type="button"
+                    onClick={() => setManagingProject(p)}
+                    className="rounded-lg bg-emeraldAccent/15 border border-emeraldAccent/40 px-3 py-1 text-emeraldAccent font-medium"
+                  >
+                    ম্যানেজ
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => void rotateProjectKey(p.id)}
                     className="rounded-lg border border-line px-2.5 py-1 text-slate-300"
                   >
-                    Key Rotate
+                    Key বদল
                   </button>
                 </div>
               </div>
@@ -586,6 +600,24 @@ export default function AdminPage() {
           recoveryRemaining={recoveryRemaining}
           onChanged={loadAll}
           onClose={() => setShow2faModal(false)}
+        />
+      )}
+
+      {managingProject && (
+        <AdminProjectManagerModal
+          project={managingProject}
+          onClose={() => setManagingProject(null)}
+          onSaved={async (newKey, rotated) => {
+            if (rotated && newKey) {
+              setCreatedKey(newKey);
+              setCreatedWebhookSecret(null);
+              setCreatedKeyNotice('প্রজেক্ট এডিটের পর নতুন API Key তৈরি হয়েছে (পুরোনোটি বন্ধ — এখনই কপি করুন):');
+            }
+            await loadAll();
+          }}
+          onDeleted={async () => {
+            await loadAll();
+          }}
         />
       )}
     </div>
